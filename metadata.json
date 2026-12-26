@@ -1,0 +1,6 @@
+{
+  "name": "居服員空檔名片產生與彙整系統",
+  "description": "結合雙軌 PNG 名片（Metadata + QR Code 備援）、CSV/Excel 批次彙整、Google Maps 銜接路線評估與 3D 空間名片預覽的居服派案工具。",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
