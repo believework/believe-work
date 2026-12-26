@@ -2,6 +2,7 @@ import type { CardData } from './types';
 
 export const METADATA_KEY = 'caregiver_card_data';
 export const STORAGE_CUSTOM_TAGS = 'caregiver_custom_tags_v1';
+export const STORAGE_AVAILABLE_TAGS = 'caregiver_available_tags_v2';
 
 export const DAYS_LIST = [
   '星期一',
@@ -98,5 +99,3 @@ export const SAMPLE_CARD_DATA: CardData = {
     },
   ],
 };
-
-export const TAICHUNG_CENTER = { lat: 24.1477, lng: 120.6736 };

@@ -1,10 +1,5 @@
-import type { CardData, QRCheckState } from '../types';
-import {
-  createQRMatrix,
-  encodeForQR,
-  formatDuration,
-  formatSlotSchedule,
-} from './cardCodec';
+import type { CardData } from '../types';
+import { formatDuration, formatSlotSchedule } from './cardCodec';
 
 function roundRectPath(
   ctx: CanvasRenderingContext2D,
@@ -62,17 +57,9 @@ function truncateText(ctx: CanvasRenderingContext2D, text: string, maxW: number)
   return s + '…';
 }
 
-export function renderCaregiverCard(
-  canvas: HTMLCanvasElement,
-  data: CardData,
-): QRCheckState {
+export function renderCaregiverCard(canvas: HTMLCanvasElement, data: CardData): void {
   const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    return { ok: false, level: 'error', payloadLen: 0, ec: null };
-  }
-
-  const qrPayload = encodeForQR(data);
-  const qrRes = createQRMatrix(qrPayload);
+  if (!ctx) return;
 
   const W = 1200;
   const OUTER_PAD = 36;
@@ -113,7 +100,7 @@ export function renderCaregiverCard(
       ? slotsHeaderH + slotHeights.reduce((a, b) => a + b, 0) + (data.slots.length - 1) * slotsGap + 24
       : slotsHeaderH + 90;
 
-  const footerH = 330;
+  const footerH = 72;
   const totalH = OUTER_PAD + headerH + tagsSectionH + slotsTotalH + footerH + OUTER_PAD;
   canvas.width = W;
   canvas.height = totalH;
@@ -382,85 +369,21 @@ export function renderCaregiverCard(
     });
   }
 
-  // Footer & QR code
+  // Minimal Footer (timestamp only; QR code and dual-track block removed)
   const footerY = totalH - OUTER_PAD - footerH;
   ctx.fillStyle = '#F8FAFC';
   ctx.fillRect(OUTER_PAD, footerY, INNER_W, footerH);
 
-  ctx.save();
-  ctx.setLineDash([8, 6]);
-  ctx.strokeStyle = '#CBD5E1';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(OUTER_PAD + 36, footerY);
-  ctx.lineTo(OUTER_PAD + INNER_W - 36, footerY);
-  ctx.stroke();
-  ctx.restore();
-
-  const leftInfoX = OUTER_PAD + 40;
-  ctx.fillStyle = '#0F766E';
-  ctx.font = `900 26px ${FONT_FAMILY}`;
-  ctx.textBaseline = 'alphabetic';
-  ctx.fillText('雙軌可讀取數位空檔名片', leftInfoX, footerY + 72);
-
-  ctx.fillStyle = '#475569';
-  ctx.font = `500 22px ${FONT_FAMILY}`;
-  ctx.fillText('• 本圖檔內嵌完整 PNG Metadata 結構化資料', leftInfoX, footerY + 120);
-  ctx.fillText('• 右側附高容錯 QR Code，壓縮轉圖仍可自動還原', leftInfoX, footerY + 158);
-  ctx.fillText('• 可直接批次上傳至彙整系統一鍵產出派案 Excel / CSV', leftInfoX, footerY + 196);
+  ctx.fillStyle = '#E2E8F0';
+  ctx.fillRect(OUTER_PAD, footerY, INNER_W, 1.5);
 
   const now = new Date();
   const dateStr = `${now.getFullYear()}/${String(now.getMonth() + 1).padStart(2, '0')}/${String(now.getDate()).padStart(2, '0')} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  ctx.fillStyle = '#94A3B8';
-  ctx.font = `500 20px ${FONT_FAMILY}`;
-  ctx.fillText(`製表時間：${dateStr}`, leftInfoX, footerY + 266);
-
-  const qrBoxSize = 276;
-  const qrBoxX = OUTER_PAD + INNER_W - qrBoxSize - 36;
-  const qrBoxY = footerY + 22;
-  roundRectPath(ctx, qrBoxX, qrBoxY, qrBoxSize, qrBoxSize, 14);
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fill();
-  ctx.strokeStyle = '#CBD5E1';
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  if (qrRes.ok && qrRes.qr) {
-    const count = qrRes.qr.getModuleCount();
-    const cell = Math.floor((qrBoxSize - 40) / count);
-    const actualSize = cell * count;
-    const offsetX = qrBoxX + Math.floor((qrBoxSize - actualSize) / 2);
-    const offsetY = qrBoxY + Math.floor((qrBoxSize - actualSize) / 2);
-    ctx.fillStyle = '#000000';
-    for (let r = 0; r < count; r++) {
-      for (let c = 0; c < count; c++) {
-        if (qrRes.qr.isDark(r, c)) {
-          ctx.fillRect(offsetX + c * cell, offsetY + r * cell, cell, cell);
-        }
-      }
-    }
-  } else {
-    ctx.fillStyle = '#DC2626';
-    ctx.font = `700 22px ${FONT_FAMILY}`;
-    ctx.textAlign = 'center';
-    ctx.fillText('資料超過 QR 上限', qrBoxX + qrBoxSize / 2, qrBoxY + qrBoxSize / 2 - 10);
-    ctx.font = `500 18px ${FONT_FAMILY}`;
-    ctx.fillText('僅保留 Metadata', qrBoxX + qrBoxSize / 2, qrBoxY + qrBoxSize / 2 + 24);
-    ctx.textAlign = 'left';
-  }
-
   ctx.fillStyle = '#64748B';
-  ctx.font = `700 17px ${FONT_FAMILY}`;
-  ctx.textAlign = 'center';
-  ctx.fillText('備援還原 QR Code', qrBoxX + qrBoxSize / 2, qrBoxY + qrBoxSize + 22);
+  ctx.font = `500 20px ${FONT_FAMILY}`;
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'right';
+  ctx.fillText(`製表時間：${dateStr}`, OUTER_PAD + INNER_W - 40, footerY + footerH / 2);
   ctx.textAlign = 'left';
   ctx.restore();
-
-  if (!qrRes.ok) {
-    return { ok: false, level: 'error', payloadLen: qrPayload.length, ec: null };
-  }
-  if (qrPayload.length > 550) {
-    return { ok: true, level: 'warn', payloadLen: qrPayload.length, ec: qrRes.ec };
-  }
-  return { ok: true, level: 'ok', payloadLen: qrPayload.length, ec: qrRes.ec };
 }

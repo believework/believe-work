@@ -24,7 +24,7 @@ export interface CardData {
   updatedAt?: string;
 }
 
-export type ParseSource = 'metadata' | 'qrcode' | 'csv';
+export type ParseSource = 'metadata' | 'csv';
 
 export interface BatchRecord {
   id: string;
@@ -41,53 +41,16 @@ export interface ParseLog {
   name: string;
 }
 
-export interface QRCheckState {
-  ok: boolean;
-  level: 'ok' | 'warn' | 'error';
-  payloadLen: number;
-  ec?: string | null;
-}
-
 export interface ParseCardResult {
   ok: boolean;
-  source?: 'metadata' | 'qrcode';
+  source?: 'metadata';
   data?: CardData;
   reason?: string;
 }
 
-export interface CitationSource {
-  url: string;
-  title?: string;
-}
-
-export interface GroundedPlace {
-  name?: string;
-  url: string;
-  reviewSnippets?: unknown[];
-}
-
-export interface AISearchResponse {
-  text: string;
-  sources: CitationSource[];
-  error?: string;
-}
-
-export interface AIMapsResponse {
-  text: string;
-  places: GroundedPlace[];
-  error?: string;
-}
-
-export interface RouteEvaluation {
-  slotIndex: number;
-  origin: string;
-  destination: string;
-  travelMode: string;
-  durationSeconds: number;
-  durationText: string;
-  distanceMeters: number;
-  distanceText: string;
-  gapMinutes: number | null;
-  feasibility: 'comfortable' | 'tight' | 'overdue' | 'unknown';
-  feasibilityLabel: string;
+export interface SlotOverlapConflict {
+  slotA: number;
+  slotB: number;
+  sharedDays: string[];
+  message: string;
 }

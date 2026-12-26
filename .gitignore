@@ -1,8 +1,76 @@
+# Dependencies & package managers
 node_modules/
-build/
+.pnp
+.pnp.*
+.npm
+.yarn/
+.pnpm-store/
+
+# Build & output artifacts
 dist/
+dist-ssr/
+build/
+out/
+.vite/
+*.tsbuildinfo
+
+# Test & coverage
 coverage/
-.DS_Store
-*.log
-.env*
+.nyc_output/
+
+# Environment variables & secrets (隱私與金鑰檔)
+.env
+.env.*
 !.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+credentials*.json
+*service-account*.json
+secrets/
+
+# Local caches & temporary files (暫存資料夾與暫存檔)
+.gmp_cache/
+.cache/
+.temp/
+tmp/
+temp/
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# OS generated files
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Editor / IDE settings
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+
+# Exported caregiver personal data (避免誤傳個資報表)
+居服員空檔彙整_*.xlsx
+居服員空檔彙整_*.csv

@@ -1,15 +1,10 @@
-import LZString from 'lz-string';
-import qrcode from 'qrcode-generator';
-import jsQR from 'jsqr';
 import {
   DAYS_LIST,
   DAY_SHORT,
-  DEFAULT_TAGS,
   JS_DAY_TO_CHINESE,
   METADATA_KEY,
-  TAICHUNG_DISTRICTS,
 } from '../constants';
-import type { CardData, ParseCardResult, TimeSlot } from '../types';
+import type { CardData, ParseCardResult, SlotOverlapConflict, TimeSlot } from '../types';
 
 export function escapeHtml(str: unknown): string {
   return String(str ?? '')
@@ -145,6 +140,88 @@ export function getSlotErrors(slot: TimeSlot): string[] {
   return errs;
 }
 
+function getSharedScheduleLabels(a: TimeSlot, b: TimeSlot): string[] {
+  if (a.scheduleType === 'weekly' && b.scheduleType === 'weekly') {
+    const daysA = sortDays(a.days);
+    const daysB = new Set(sortDays(b.days));
+    return daysA.filter((d) => daysB.has(d));
+  }
+  if (a.scheduleType === 'dates' && b.scheduleType === 'dates') {
+    const datesA = sortDates(a.dates);
+    const datesB = new Set(sortDates(b.dates));
+    return datesA.filter((dt) => datesB.has(dt)).map(formatDateDisplay);
+  }
+  const weeklySlot = a.scheduleType === 'weekly' ? a : b;
+  const dateSlot = a.scheduleType === 'dates' ? a : b;
+  const weekSet = new Set(sortDays(weeklySlot.days));
+  return sortDates(dateSlot.dates)
+    .filter((dt) => weekSet.has(`星期${getDateWeekdayZh(dt)}`))
+    .map(formatDateDisplay);
+}
+
+function describeSlotWindow(slot: TimeSlot): string {
+  const start = normalizeTimeString(slot.endTime);
+  const startText = start.ok && start.value ? start.value : '未填';
+  if (slot.noNext) return `${startText}～無後續行程`;
+  const end = normalizeTimeString(slot.nextTime);
+  const endText = end.ok && end.value ? end.value : '未填';
+  return `${startText}～${endText}`;
+}
+
+function slotsTimeOverlap(a: TimeSlot, b: TimeSlot): boolean {
+  const startA = timeToMinutes(a.endTime);
+  const endA = a.noNext ? 24 * 60 : timeToMinutes(a.nextTime);
+  const startB = timeToMinutes(b.endTime);
+  const endB = b.noNext ? 24 * 60 : timeToMinutes(b.nextTime);
+
+  const validRangeA = startA !== null && endA !== null && startA < endA;
+  const validRangeB = startB !== null && endB !== null && startB < endB;
+
+  if (validRangeA && validRangeB) {
+    return startA < endB && startB < endA;
+  }
+
+  // Catch partial inputs immediately (e.g. Slot 1 is 12:00~14:20 and Slot 2 only has endTime 14:05)
+  if (validRangeA && startB !== null && endB === null) {
+    return startB >= startA && startB < endA;
+  }
+  if (validRangeB && startA !== null && endA === null) {
+    return startA >= startB && startA < endB;
+  }
+  if (validRangeA && startB === null && endB !== null) {
+    return endB > startA && endB <= endA;
+  }
+  if (validRangeB && startA === null && endA !== null) {
+    return endA > startB && endA <= endB;
+  }
+  if (startA !== null && startB !== null && endA === null && endB === null && startA === startB) {
+    return true;
+  }
+  return false;
+}
+
+export function detectSlotOverlaps(slots: TimeSlot[]): SlotOverlapConflict[] {
+  const conflicts: SlotOverlapConflict[] = [];
+  for (let i = 0; i < slots.length; i++) {
+    for (let j = i + 1; j < slots.length; j++) {
+      const sharedDays = getSharedScheduleLabels(slots[i], slots[j]);
+      if (sharedDays.length === 0) continue;
+      if (!slotsTimeOverlap(slots[i], slots[j])) continue;
+
+      const dayText = sharedDays.join('、');
+      const winA = describeSlotWindow(slots[i]);
+      const winB = describeSlotWindow(slots[j]);
+      conflicts.push({
+        slotA: i,
+        slotB: j,
+        sharedDays,
+        message: `時段 ${i + 1}（${winA}）與時段 ${j + 1}（${winB}）在「${dayText}」有時間重疊，請檢查前案結束與後續開始時間`,
+      });
+    }
+  }
+  return conflicts;
+}
+
 export function formatDuration(endTime: string, nextTime: string): string {
   const a = timeToMinutes(endTime);
   const b = timeToMinutes(nextTime);
@@ -197,160 +274,6 @@ export function normalizeCardData(data: Partial<CardData>): CardData {
     slots: Array.isArray(data.slots) ? data.slots.map((s) => normalizeSlot(s)) : [],
     updatedAt: data.updatedAt || new Date().toISOString(),
   };
-}
-
-export function encodeForQR(fullData: CardData): string {
-  const compactTags = (fullData.tags || []).map((t) => {
-    const idx = DEFAULT_TAGS.indexOf(t);
-    return idx >= 0 ? idx : t;
-  });
-  const encodeDist = (d: string) => {
-    if (!d) return '';
-    const idx = TAICHUNG_DISTRICTS.indexOf(d);
-    return idx >= 0 ? idx : d;
-  };
-  const compactSlots = (fullData.slots || []).map((s) => {
-    const isDates = s.scheduleType === 'dates';
-    let schedVal: string[] | number;
-    if (isDates) {
-      schedVal = sortDates(s.dates);
-    } else {
-      let mask = 0;
-      (s.days || []).forEach((d) => {
-        const i = DAYS_LIST.indexOf(normalizeDayName(d));
-        if (i >= 0) mask |= 1 << i;
-      });
-      schedVal = mask;
-    }
-    return [
-      isDates ? 1 : 0,
-      schedVal,
-      s.endTime || '',
-      encodeDist(s.endDist),
-      s.endRoad || '',
-      s.noNext ? 1 : 0,
-      s.noNext ? '' : s.nextTime || '',
-      s.noNext ? '' : encodeDist(s.nextDist),
-      s.noNext ? '' : s.nextRoad || '',
-      (s.areas || []).map(encodeDist),
-    ];
-  });
-  return (
-    'CC2:' +
-    LZString.compressToBase64(
-      JSON.stringify([
-        2,
-        fullData.name || '',
-        fullData.org || '',
-        fullData.phone || '',
-        compactTags,
-        compactSlots,
-      ]),
-    )
-  );
-}
-
-export function decodeFromQR(qrText: string): CardData | null {
-  if (!qrText || typeof qrText !== 'string') return null;
-  const decodeDist = (v: unknown) =>
-    typeof v === 'number' ? TAICHUNG_DISTRICTS[v] || '' : String(v || '');
-  const decodeTag = (v: unknown) =>
-    typeof v === 'number' ? DEFAULT_TAGS[v] || '' : String(v || '');
-
-  if (qrText.startsWith('CC2:')) {
-    const jsonStr = LZString.decompressFromBase64(qrText.slice(4));
-    if (!jsonStr) return null;
-    const arr = JSON.parse(jsonStr);
-    if (!Array.isArray(arr) || arr[0] !== 2) return null;
-    return normalizeCardData({
-      v: 2,
-      name: String(arr[1] || ''),
-      org: String(arr[2] || ''),
-      phone: String(arr[3] || ''),
-      tags: (arr[4] || []).map(decodeTag).filter(Boolean),
-      slots: (arr[5] || []).map((s: unknown[]) => {
-        const isDates = s[0] === 1;
-        const days: string[] = [];
-        let dates: string[] = [];
-        if (isDates) {
-          dates = Array.isArray(s[1]) ? (s[1] as string[]) : [];
-        } else {
-          const mask = Number(s[1]) || 0;
-          DAYS_LIST.forEach((d, i) => {
-            if (mask & (1 << i)) days.push(d);
-          });
-        }
-        return {
-          scheduleType: isDates ? 'dates' : 'weekly',
-          days,
-          dates,
-          endTime: String(s[2] || ''),
-          endDist: decodeDist(s[3]),
-          endRoad: String(s[4] || ''),
-          noNext: Boolean(s[5]),
-          nextTime: s[5] ? '' : String(s[6] || ''),
-          nextDist: s[5] ? '' : decodeDist(s[7]),
-          nextRoad: s[5] ? '' : String(s[8] || ''),
-          areas: Array.isArray(s[9]) ? s[9].map(decodeDist).filter(Boolean) : [],
-        };
-      }),
-    });
-  }
-
-  if (qrText.startsWith('CC1:')) {
-    const jsonStr = LZString.decompressFromBase64(qrText.slice(4));
-    if (!jsonStr) return null;
-    const arr = JSON.parse(jsonStr);
-    if (!Array.isArray(arr) || arr[0] !== 1) return null;
-    return normalizeCardData({
-      v: 1,
-      name: String(arr[1] || ''),
-      org: String(arr[2] || ''),
-      phone: String(arr[3] || ''),
-      tags: (arr[4] || []).map(decodeTag).filter(Boolean),
-      slots: (arr[5] || []).map((s: unknown[]) => ({
-        scheduleType: 'weekly' as const,
-        days: [DAYS_LIST[Number(s[0])] || '星期一'],
-        dates: [],
-        endTime: String(s[1] || ''),
-        endDist: decodeDist(s[2]),
-        endRoad: String(s[3] || ''),
-        noNext: Boolean(s[4]),
-        nextTime: s[4] ? '' : String(s[5] || ''),
-        nextDist: s[4] ? '' : decodeDist(s[6]),
-        nextRoad: s[4] ? '' : String(s[7] || ''),
-        areas: Array.isArray(s[8]) ? s[8].map(decodeDist).filter(Boolean) : [],
-      })),
-    });
-  }
-
-  if (qrText.startsWith('{')) {
-    const parsed = JSON.parse(qrText);
-    if (parsed && parsed.name !== undefined) return normalizeCardData(parsed);
-  }
-  return null;
-}
-
-export interface QRMatrixResult {
-  qr: ReturnType<typeof qrcode> | null;
-  ec: 'Q' | 'M' | 'L' | null;
-  ok: boolean;
-}
-
-export function createQRMatrix(text: string): QRMatrixResult {
-  const levels: Array<'Q' | 'M' | 'L'> =
-    text.length <= 280 ? ['Q', 'M', 'L'] : text.length <= 650 ? ['M', 'L'] : ['L'];
-  for (const ec of levels) {
-    try {
-      const qr = qrcode(0, ec);
-      qr.addData(text, 'Byte');
-      qr.make();
-      return { qr, ec, ok: true };
-    } catch {
-      // Fallback to lower EC level
-    }
-  }
-  return { qr: null, ec: null, ok: false };
 }
 
 const CRC32_TABLE = (() => {
@@ -472,78 +395,6 @@ export function readPngMetadata(pngBytes: Uint8Array, keyword: string): string |
   return null;
 }
 
-function loadImageFromBuffer(arrayBuffer: ArrayBuffer, mimeType: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(new Blob([arrayBuffer], { type: mimeType }));
-    const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(url);
-      resolve(img);
-    };
-    img.onerror = (err) => {
-      URL.revokeObjectURL(url);
-      reject(err);
-    };
-    img.src = url;
-  });
-}
-
-function decodeQRFromImageMultiStage(img: HTMLImageElement): string | null {
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) return null;
-
-  const w = img.naturalWidth || img.width;
-  const h = img.naturalHeight || img.height;
-
-  const tryRegion = (
-    sx: number,
-    sy: number,
-    sw: number,
-    sh: number,
-    scale = 1,
-    enhance = false,
-  ): string | null => {
-    const dw = Math.max(1, Math.round(sw * scale));
-    const dh = Math.max(1, Math.round(sh * scale));
-    canvas.width = dw;
-    canvas.height = dh;
-    ctx.imageSmoothingEnabled = scale < 1;
-    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
-    const imgData = ctx.getImageData(0, 0, dw, dh);
-    if (enhance) {
-      const d = imgData.data;
-      for (let i = 0; i < d.length; i += 4) {
-        const v = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2] < 145 ? 0 : 255;
-        d[i] = d[i + 1] = d[i + 2] = v;
-      }
-    }
-    const res = jsQR(imgData.data, dw, dh, { inversionAttempts: 'dontInvert' });
-    return res ? res.data : null;
-  };
-
-  const cropSide = Math.min(w, h, Math.round(w * 0.45));
-  const rx = Math.max(0, w - cropSide);
-  const ry = Math.max(0, h - cropSide);
-
-  let found = tryRegion(rx, ry, cropSide, cropSide, 1, false);
-  if (found) return found;
-
-  found = tryRegion(rx, ry, cropSide, cropSide, cropSide < 350 ? 2 : 1, true);
-  if (found) return found;
-
-  const bw = Math.round(w * 0.55);
-  const bh = Math.round(h * 0.5);
-  found = tryRegion(w - bw, h - bh, bw, bh, 1, false);
-  if (found) return found;
-
-  const fullScale = Math.max(w, h) > 1600 ? 1600 / Math.max(w, h) : 1;
-  found = tryRegion(0, 0, w, h, fullScale, false);
-  if (found) return found;
-
-  return tryRegion(0, 0, w, h, fullScale, true);
-}
-
 export async function parseCardImageFile(file: File): Promise<ParseCardResult> {
   const arrayBuffer = await file.arrayBuffer();
   const bytes = new Uint8Array(arrayBuffer);
@@ -558,20 +409,9 @@ export async function parseCardImageFile(file: File): Promise<ParseCardResult> {
         }
       }
     } catch (e) {
-      console.warn('Metadata fallback to QR:', e);
+      console.warn('Metadata parse failed:', e);
     }
   }
 
-  try {
-    const img = await loadImageFromBuffer(arrayBuffer, file.type || 'image/png');
-    const qrRaw = decodeQRFromImageMultiStage(img);
-    if (qrRaw) {
-      const decoded = decodeFromQR(qrRaw);
-      if (decoded) return { ok: true, source: 'qrcode', data: decoded };
-    }
-  } catch (e) {
-    console.warn('QR fallback failed:', e);
-  }
-
-  return { ok: false, reason: '讀取失敗（圖片過於模糊或非本網站產出）' };
+  return { ok: false, reason: '讀取失敗（僅支援本網站產出的原始 PNG 名片檔，請勿經通訊軟體壓縮轉圖）' };
 }

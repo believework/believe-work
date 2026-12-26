@@ -1,32 +1,34 @@
 import {
   DAYS_LIST,
   DEFAULT_TAGS,
+  METADATA_KEY,
+  SAMPLE_CARD_DATA,
+  STORAGE_AVAILABLE_TAGS,
   STORAGE_CUSTOM_TAGS,
   TAICHUNG_DISTRICTS,
   TIME_OPTIONS,
-  SAMPLE_CARD_DATA,
 } from '../constants';
 import type {
   BatchRecord,
   CardData,
   ParseLog,
-  QRCheckState,
-  RouteEvaluation,
+  SlotOverlapConflict,
   TimeSlot,
 } from '../types';
 import {
+  detectSlotOverlaps,
   escapeHtml,
   formatDateDisplay,
   formatDuration,
   formatSlotSchedule,
   getLocalTodayISO,
   getSlotErrors,
+  injectPngITXt,
   normalizeCardData,
+  normalizeDayName,
   normalizeSlot,
   normalizeTimeString,
   parseCardImageFile,
-  injectPngITXt,
-  normalizeDayName,
   sortDates,
   sortDays,
 } from '../services/cardCodec';
@@ -38,30 +40,36 @@ import {
   parseCardsFromCSVText,
   triggerCSVDownload,
 } from '../services/csvExcel';
-import { queryMapsGrounding, querySearchGrounding } from '../services/aiService';
-import {
-  evaluateAndRenderRoutes,
-  initCaregiverMap,
-  type CaregiverTravelMode,
-} from '../services/mapsService';
-import { METADATA_KEY } from '../constants';
 
-type ActiveTab = 'create' | 'batch' | 'map';
+type ActiveTab = 'create' | 'batch';
+type PendingOverlapAction = 'download-png' | 'export-csv' | null;
 
-function loadCustomTags(): string[] {
+function loadAvailableTags(): string[] {
   try {
-    const raw = localStorage.getItem(STORAGE_CUSTOM_TAGS);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+    const rawV2 = localStorage.getItem(STORAGE_AVAILABLE_TAGS);
+    if (rawV2 !== null) {
+      const parsed = JSON.parse(rawV2);
+      if (Array.isArray(parsed)) {
+        return Array.from(new Set(parsed.map(String).filter(Boolean)));
+      }
+    }
+    const rawLegacy = localStorage.getItem(STORAGE_CUSTOM_TAGS);
+    const legacyCustom: string[] = [];
+    if (rawLegacy) {
+      const parsedLegacy = JSON.parse(rawLegacy);
+      if (Array.isArray(parsedLegacy)) {
+        legacyCustom.push(...parsedLegacy.map(String).filter(Boolean));
+      }
+    }
+    return Array.from(new Set([...DEFAULT_TAGS, ...legacyCustom]));
   } catch {
-    return [];
+    return [...DEFAULT_TAGS];
   }
 }
 
-function saveCustomTags(tags: string[]): void {
+function saveAvailableTags(tags: string[]): void {
   try {
-    localStorage.setItem(STORAGE_CUSTOM_TAGS, JSON.stringify(tags));
+    localStorage.setItem(STORAGE_AVAILABLE_TAGS, JSON.stringify(tags));
   } catch {
     // Ignore storage quota errors
   }
@@ -136,9 +144,9 @@ function getOffsetDateISO(offsetDays: number): string {
 }
 
 export function mountAppController(root: HTMLElement): void {
-  let customTags: string[] = loadCustomTags();
+  let availableTags: string[] = loadAvailableTags();
   let cardData: CardData = deepCloneCard(SAMPLE_CARD_DATA);
-  let lastQRState: QRCheckState = { ok: true, level: 'ok', payloadLen: 0, ec: 'Q' };
+  let lastOverlapSignature = '';
 
   // Tab 2 state
   let batchRecords: BatchRecord[] = [];
@@ -150,51 +158,18 @@ export function mountAppController(root: HTMLElement): void {
   let filterDay = '';
   let filterDate = '';
 
-  // Tab 3 state
-  let mapInstance: google.maps.Map | null = null;
-  let mapInitializing = false;
-  let mapError = '';
-  let travelMode: CaregiverTravelMode = 'TWO_WHEELER';
-  let routeEvaluations: RouteEvaluation[] = [];
-  let routeErrors: string[] = [];
-  let isEvaluatingRoutes = false;
-
-  let mapsGroundingQuery = '台中 太平 大里 霧峰 長照機構 日照中心 居家服務單位';
-  let mapsGroundingResult: {
-    text: string;
-    places: Array<{ name?: string; url: string; reviewSnippets?: unknown[] }>;
-  } | null = null;
-  let mapsGroundingError = '';
-  let isLoadingMapsGrounding = false;
-
-  let searchGroundingQuery = '台中市長期照顧 居家服務 補助申請與最新規定';
-  let searchGroundingResult: {
-    text: string;
-    sources: Array<{ url: string; title?: string }>;
-  } | null = null;
-  let searchGroundingError = '';
-  let isLoadingSearchGrounding = false;
-
   // Modal state
   let pendingCSVCards: CardData[] | null = null;
   let detailRecordId: string | null = null;
-  let editingCustomTagIndex: number | null = null;
+  let editingTagIndex: number | null = null;
+  let overlapModalConflicts: SlotOverlapConflict[] | null = null;
+  let pendingOverlapAction: PendingOverlapAction = null;
 
   const previewCanvas = document.createElement('canvas');
   previewCanvas.className = 'w-full h-auto rounded-xl border border-slate-200 bg-white';
 
   // Build static outer shell once
   root.innerHTML = `
-    <div id="gmp-quota-banner" class="hidden sticky top-0 z-50 w-full bg-amber-100 border-b border-amber-300 text-amber-950 px-4 py-2.5 text-sm shadow-sm pointer-events-auto">
-      <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2 font-medium">
-          <span>⚠️ Google Maps Demo 金鑰已達配額上限或驗證失敗，地圖與部分即時情報功能暫時受限。</span>
-          <a href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors" target="_blank" rel="noopener noreferrer" class="underline font-bold text-amber-900 hover:text-amber-700">查看配額解決方式</a>
-        </div>
-        <button id="dismiss-quota-banner" type="button" class="text-xs px-2.5 py-1 rounded bg-amber-200 hover:bg-amber-300 font-bold text-amber-900">關閉提示</button>
-      </div>
-    </div>
-
     <div class="workspace-shell">
       <header class="bg-white border-b border-slate-200 shadow-xs shrink-0">
         <div class="max-w-7xl mx-auto px-4 py-3 flex flex-col gap-3">
@@ -205,7 +180,7 @@ export function mountAppController(root: HTMLElement): void {
                 居服員空檔名片產生與彙整系統
               </h1>
               <p class="text-xs text-slate-500 mt-0.5">
-                雙軌可讀取 PNG 名片（Metadata + QR Code）｜批次彙整 Excel / CSV｜Google 地圖路線與即時情報
+                PNG 空檔名片產生（含時段重疊提醒）｜批次彙整 Excel / CSV
               </p>
             </div>
           </div>
@@ -214,7 +189,6 @@ export function mountAppController(root: HTMLElement): void {
             <button data-tab="batch" type="button" class="px-4 py-2 rounded-lg text-sm font-bold transition tab-inactive">
               2. 上傳名片彙整 Excel <span id="batch-count-badge" class="ml-1 inline-block px-1.5 py-0.5 text-[11px] rounded-full bg-slate-200 text-slate-700">0</span>
             </button>
-            <button data-tab="map" type="button" class="px-4 py-2 rounded-lg text-sm font-bold transition tab-inactive">3. 地圖路線與即時情報</button>
           </nav>
         </div>
       </header>
@@ -223,23 +197,20 @@ export function mountAppController(root: HTMLElement): void {
         <div class="max-w-7xl mx-auto px-4 py-5 pb-20">
           <section id="tab-create"></section>
           <section id="tab-batch" class="hidden"></section>
-          <section id="tab-map" class="hidden"></section>
         </div>
       </main>
     </div>
 
     <div id="modal-container" class="pointer-events-auto"></div>
-    <div id="toast-container" class="fixed bottom-5 right-5 z-[60] flex flex-col gap-2 pointer-events-none"></div>
+    <div id="toast-container" class="fixed bottom-5 right-5 z-[60] flex flex-col gap-2 max-w-md pointer-events-none"></div>
 
-    <input id="input-import-card-img" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg" class="hidden" />
+    <input id="input-import-card-img" type="file" accept=".png,image/png" class="hidden" />
     <input id="input-import-single-csv" type="file" accept=".csv,text/csv" class="hidden" />
-    <input id="input-batch-files" type="file" multiple accept=".png,.jpg,.jpeg,.csv,image/png,image/jpeg,text/csv" class="hidden" />
+    <input id="input-batch-files" type="file" multiple accept=".png,.csv,image/png,text/csv" class="hidden" />
   `;
 
-  const quotaBanner = root.querySelector<HTMLElement>('#gmp-quota-banner')!;
   const tabCreateEl = root.querySelector<HTMLElement>('#tab-create')!;
   const tabBatchEl = root.querySelector<HTMLElement>('#tab-batch')!;
-  const tabMapEl = root.querySelector<HTMLElement>('#tab-map')!;
   const batchCountBadge = root.querySelector<HTMLElement>('#batch-count-badge')!;
   const modalContainer = root.querySelector<HTMLElement>('#modal-container')!;
   const toastContainer = root.querySelector<HTMLElement>('#toast-container')!;
@@ -248,15 +219,11 @@ export function mountAppController(root: HTMLElement): void {
   const inputImportSingleCSV = root.querySelector<HTMLInputElement>('#input-import-single-csv')!;
   const inputBatchFiles = root.querySelector<HTMLInputElement>('#input-batch-files')!;
 
-  window.addEventListener('gmp-quota-exceeded', () => {
-    quotaBanner.classList.remove('hidden');
-  });
-
-  root.querySelector('#dismiss-quota-banner')?.addEventListener('click', () => {
-    quotaBanner.classList.add('hidden');
-  });
-
-  function showToast(message: string, type: 'success' | 'warn' | 'error' | 'info' = 'info'): void {
+  function showToast(
+    message: string,
+    type: 'success' | 'warn' | 'error' | 'info' = 'info',
+    durationMs = 3200,
+  ): void {
     const colors: Record<string, string> = {
       success: 'bg-emerald-700 text-white border-emerald-500',
       warn: 'bg-amber-600 text-white border-amber-400',
@@ -264,13 +231,13 @@ export function mountAppController(root: HTMLElement): void {
       info: 'bg-slate-800 text-white border-slate-600',
     };
     const el = document.createElement('div');
-    el.className = `px-4 py-2.5 rounded-lg border shadow-lg text-sm font-bold transition-opacity duration-300 ${colors[type]}`;
+    el.className = `px-4 py-2.5 rounded-lg border shadow-lg text-sm font-bold leading-snug transition-opacity duration-300 ${colors[type]}`;
     el.textContent = message;
     toastContainer.appendChild(el);
     setTimeout(() => {
       el.style.opacity = '0';
       setTimeout(() => el.remove(), 320);
-    }, 3000);
+    }, durationMs);
   }
 
   function updateBatchBadge(): void {
@@ -278,23 +245,54 @@ export function mountAppController(root: HTMLElement): void {
   }
 
   function updatePreviewCanvas(): void {
-    lastQRState = renderCaregiverCard(previewCanvas, cardData);
-    const statusBox = tabCreateEl.querySelector<HTMLElement>('#qr-status-box');
-    if (statusBox) {
-      if (!lastQRState.ok) {
-        statusBox.className =
-          'rounded-lg border border-rose-300 bg-rose-50 text-rose-800 px-3 py-2 text-xs font-bold';
-        statusBox.textContent = `資料量過大（編碼 ${lastQRState.payloadLen} 字元），已超過 QR Code 容量上限；匯出仍會保留完整 PNG Metadata。建議精簡文字或拆成多張名片。`;
-      } else if (lastQRState.level === 'warn') {
-        statusBox.className =
-          'rounded-lg border border-amber-300 bg-amber-50 text-amber-800 px-3 py-2 text-xs font-bold';
-        statusBox.textContent = `QR Code 資料接近上限（${lastQRState.payloadLen} 字元，容錯等級 ${lastQRState.ec}）。建議改以 LINE「檔案」傳送保留完整精度。`;
-      } else {
-        statusBox.className =
-          'rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 px-3 py-2 text-xs font-medium';
-        statusBox.textContent = `雙軌備援就緒：PNG Metadata + QR Code（${lastQRState.payloadLen} 字元，容錯等級 ${lastQRState.ec}）`;
-      }
+    renderCaregiverCard(previewCanvas, cardData);
+  }
+
+  function notifyIfOverlapsChanged(forceToast = false): SlotOverlapConflict[] {
+    const conflicts = detectSlotOverlaps(cardData.slots);
+    const sig = conflicts.map((c) => `${c.slotA}-${c.slotB}:${c.message}`).join('|');
+    if (conflicts.length > 0 && (forceToast || sig !== lastOverlapSignature)) {
+      showToast(`⚠️ 時段重疊提醒：${conflicts[0].message}`, 'warn', 5200);
     }
+    lastOverlapSignature = sig;
+    return conflicts;
+  }
+
+  function executeDownloadPng(): void {
+    updatePreviewCanvas();
+    previewCanvas.toBlob((blob) => {
+      if (!blob) {
+        showToast('匯出圖片失敗', 'error');
+        return;
+      }
+      blob
+        .arrayBuffer()
+        .then((buf) => {
+          const rawBytes = new Uint8Array(buf);
+          const payloadObj = normalizeCardData({ ...cardData, updatedAt: new Date().toISOString() });
+          const injected = injectPngITXt(rawBytes, METADATA_KEY, JSON.stringify(payloadObj));
+          const outBlob = new Blob([injected], { type: 'image/png' });
+          const url = URL.createObjectURL(outBlob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `${cardData.name.trim()}_空檔名片.png`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          showToast(`已下載「${cardData.name.trim()}_空檔名片.png」`, 'success');
+        })
+        .catch((err) => {
+          console.error(err);
+          showToast('寫入 PNG Metadata 失敗', 'error');
+        });
+    }, 'image/png');
+  }
+
+  function executeExportSingleCsv(): void {
+    const csv = buildCSVFromCards([cardData]);
+    triggerCSVDownload(csv, `${cardData.name.trim()}_空檔名片.csv`);
+    showToast('已匯出 CSV 檔案', 'success');
   }
 
   function switchTab(next: ActiveTab): void {
@@ -304,15 +302,11 @@ export function mountAppController(root: HTMLElement): void {
     });
     tabCreateEl.classList.toggle('hidden', next !== 'create');
     tabBatchEl.classList.toggle('hidden', next !== 'batch');
-    tabMapEl.classList.toggle('hidden', next !== 'map');
 
     if (next === 'create') {
       updatePreviewCanvas();
     } else if (next === 'batch') {
       renderBatchTab();
-    } else if (next === 'map') {
-      renderMapTab();
-      ensureMapInitialized();
     }
   }
 
@@ -323,11 +317,13 @@ export function mountAppController(root: HTMLElement): void {
     });
   });
 
-  function getAllAvailableTags(): string[] {
-    const imported = cardData.tags.filter(
-      (t) => !DEFAULT_TAGS.includes(t) && !customTags.includes(t),
-    );
-    return [...DEFAULT_TAGS, ...customTags, ...imported];
+  function getAllDisplayTags(): string[] {
+    const imported = cardData.tags.filter((t) => !availableTags.includes(t));
+    return [...availableTags, ...imported];
+  }
+
+  function hasMissingDefaultTags(): boolean {
+    return DEFAULT_TAGS.some((t) => !availableTags.includes(t));
   }
 
   function getDistrictOptions(selected: string): string {
@@ -346,19 +342,29 @@ export function mountAppController(root: HTMLElement): void {
     );
   }
 
-  function renderCreateTab(): void {
-    const allTags = getAllAvailableTags();
+  function renderCreateTab(checkOverlapToast = false): void {
+    const allTags = getAllDisplayTags();
     const todayISO = getLocalTodayISO();
+    const overlapConflicts = checkOverlapToast
+      ? notifyIfOverlapsChanged(false)
+      : detectSlotOverlaps(cardData.slots);
+
+    const overlapsBySlot = new Map<number, SlotOverlapConflict[]>();
+    overlapConflicts.forEach((c) => {
+      overlapsBySlot.set(c.slotA, [...(overlapsBySlot.get(c.slotA) || []), c]);
+      overlapsBySlot.set(c.slotB, [...(overlapsBySlot.get(c.slotB) || []), c]);
+    });
 
     const slotsHtml = cardData.slots
       .map((slot, idx) => {
         const errs = getSlotErrors(slot);
+        const slotOverlaps = overlapsBySlot.get(idx) || [];
         const isDates = slot.scheduleType === 'dates';
         const nonTaichungAreas = slot.areas.filter((a) => !TAICHUNG_DISTRICTS.includes(a));
         const orderedAreas = [...nonTaichungAreas, ...TAICHUNG_DISTRICTS];
 
         return `
-          <div class="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3" data-slot-idx="${idx}">
+          <div class="rounded-xl border ${slotOverlaps.length > 0 ? 'border-amber-400 bg-amber-50/40 ring-1 ring-amber-300' : 'border-slate-200 bg-slate-50/70'} p-4 space-y-3" data-slot-idx="${idx}">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2.5">
               <div class="flex items-center gap-2">
                 <span class="px-2.5 py-0.5 rounded-md text-xs font-black text-white ${isDates ? 'bg-indigo-700' : 'bg-teal-700'}">時段 ${idx + 1}</span>
@@ -366,6 +372,11 @@ export function mountAppController(root: HTMLElement): void {
                   <button type="button" data-action="slot-type" data-idx="${idx}" data-type="weekly" class="px-2.5 py-1 ${!isDates ? 'bg-teal-700 text-white' : 'text-slate-600 hover:bg-slate-100'}">固定星期</button>
                   <button type="button" data-action="slot-type" data-idx="${idx}" data-type="dates" class="px-2.5 py-1 ${isDates ? 'bg-indigo-700 text-white' : 'text-slate-600 hover:bg-slate-100'}">特定日期</button>
                 </div>
+                ${
+                  slotOverlaps.length > 0
+                    ? `<span class="px-2 py-0.5 rounded-full bg-amber-200 text-amber-950 text-[11px] font-black">⚠️ 時段重疊</span>`
+                    : ''
+                }
               </div>
               <div class="flex items-center gap-1.5">
                 <button type="button" data-action="slot-duplicate" data-idx="${idx}" class="px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100">複製</button>
@@ -526,6 +537,11 @@ export function mountAppController(root: HTMLElement): void {
                 ? `<div class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700 space-y-0.5">${errs.map((e) => `<div>• ${escapeHtml(e)}</div>`).join('')}</div>`
                 : ''
             }
+            ${
+              slotOverlaps.length > 0
+                ? `<div class="rounded-lg border border-amber-300 bg-amber-100/80 px-3 py-2 text-xs font-bold text-amber-950 space-y-0.5">${slotOverlaps.map((c) => `<div>⚠️ ${escapeHtml(c.message)}</div>`).join('')}</div>`
+                : ''
+            }
           </div>
         `;
       })
@@ -566,34 +582,47 @@ export function mountAppController(root: HTMLElement): void {
           <section class="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <h2 class="text-sm font-black text-slate-900 border-l-4 border-teal-600 pl-2.5">特質標籤（已選 ${cardData.tags.length} 項）</h2>
-              <span class="text-[11px] text-slate-500">自訂標籤會自動儲存在本機瀏覽器</span>
+              <div class="flex items-center gap-2">
+                ${
+                  hasMissingDefaultTags()
+                    ? `<button id="btn-restore-default-tags" type="button" class="text-[11px] font-bold text-teal-700 hover:underline">還原預設標籤</button>`
+                    : ''
+                }
+                <span class="text-[11px] text-slate-500">所有標籤皆可編輯或刪除，自動儲存在本機</span>
+              </div>
             </div>
             <div class="flex flex-wrap gap-2">
-              ${allTags
-                .map((tag) => {
-                  const selected = cardData.tags.includes(tag);
-                  const customIdx = customTags.indexOf(tag);
-                  return `
-                    <div class="inline-flex items-center rounded-full border ${
-                      selected
-                        ? 'bg-teal-700 text-white border-teal-700'
-                        : 'bg-slate-50 text-slate-700 border-slate-300'
-                    } overflow-hidden">
-                      <button type="button" data-action="toggle-tag" data-tag="${escapeHtml(tag)}" class="px-3 py-1 text-xs font-bold hover:opacity-90">
-                        ${escapeHtml(tag)}
-                      </button>
-                      ${
-                        customIdx >= 0
-                          ? `
-                            <button type="button" data-action="edit-custom-tag" data-cidx="${customIdx}" title="編輯" class="px-1.5 py-1 text-[11px] opacity-80 hover:opacity-100 border-l ${selected ? 'border-teal-500' : 'border-slate-300'}">✎</button>
-                            <button type="button" data-action="delete-custom-tag" data-cidx="${customIdx}" title="刪除" class="px-1.5 py-1 text-[11px] opacity-80 hover:opacity-100 hover:text-rose-300">×</button>
-                          `
-                          : ''
-                      }
-                    </div>
-                  `;
-                })
-                .join('')}
+              ${
+                allTags.length === 0
+                  ? `<span class="text-xs text-slate-400">目前無標籤，請由下方新增或點擊「還原預設標籤」</span>`
+                  : allTags
+                      .map((tag) => {
+                        const selected = cardData.tags.includes(tag);
+                        const availIdx = availableTags.indexOf(tag);
+                        return `
+                          <div class="inline-flex items-center rounded-full border ${
+                            selected
+                              ? 'bg-teal-700 text-white border-teal-700'
+                              : 'bg-slate-50 text-slate-700 border-slate-300'
+                          } overflow-hidden">
+                            <button type="button" data-action="toggle-tag" data-tag="${escapeHtml(tag)}" class="px-3 py-1 text-xs font-bold hover:opacity-90">
+                              ${escapeHtml(tag)}
+                            </button>
+                            ${
+                              availIdx >= 0
+                                ? `
+                                  <button type="button" data-action="edit-tag" data-tidx="${availIdx}" title="編輯標籤" class="px-1.5 py-1 text-[11px] opacity-80 hover:opacity-100 border-l ${selected ? 'border-teal-500' : 'border-slate-300'}">✎</button>
+                                  <button type="button" data-action="delete-tag" data-tidx="${availIdx}" title="刪除標籤" class="px-1.5 py-1 text-[11px] opacity-80 hover:opacity-100 hover:text-rose-400">×</button>
+                                `
+                                : `
+                                  <button type="button" data-action="remove-imported-tag" data-tag="${escapeHtml(tag)}" title="移除標籤" class="px-1.5 py-1 text-[11px] opacity-80 hover:opacity-100 hover:text-rose-400 border-l ${selected ? 'border-teal-500' : 'border-slate-300'}">×</button>
+                                `
+                            }
+                          </div>
+                        `;
+                      })
+                      .join('')
+              }
             </div>
             <div class="flex flex-wrap gap-2 pt-1">
               <input id="input-new-tag" type="text" placeholder="新增自訂標籤（例如：會開手排車）"
@@ -607,6 +636,16 @@ export function mountAppController(root: HTMLElement): void {
               <h2 class="text-sm font-black text-slate-900 border-l-4 border-teal-600 pl-2.5">有空時間時段（共 ${cardData.slots.length} 筆）</h2>
               <button id="btn-add-slot" type="button" class="px-3.5 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-bold hover:bg-teal-800">+ 新增時段</button>
             </div>
+            ${
+              overlapConflicts.length > 0
+                ? `
+                  <div class="rounded-lg border border-amber-400 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 space-y-1">
+                    <div class="font-black text-amber-900">⚠️ 偵測到 ${overlapConflicts.length} 處時段重疊，請檢查並修正時間：</div>
+                    ${overlapConflicts.map((c) => `<div class="font-medium">• ${escapeHtml(c.message)}</div>`).join('')}
+                  </div>
+                `
+                : ''
+            }
             <div class="space-y-3">
               ${
                 cardData.slots.length === 0
@@ -622,14 +661,13 @@ export function mountAppController(root: HTMLElement): void {
             <div class="flex items-center justify-between">
               <h2 class="text-sm font-black text-slate-900">即時名片預覽（1200px 高解析度）</h2>
             </div>
-            <div id="qr-status-box" class="rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 px-3 py-2 text-xs font-medium"></div>
             <div class="preview-canvas-wrap" id="preview-mount"></div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button id="btn-download-png" type="button" class="px-4 py-2.5 rounded-lg bg-teal-700 text-white text-sm font-bold hover:bg-teal-800 shadow-sm">⬇ 下載雙軌 PNG 名片</button>
+              <button id="btn-download-png" type="button" class="px-4 py-2.5 rounded-lg bg-teal-700 text-white text-sm font-bold hover:bg-teal-800 shadow-sm">⬇ 下載 PNG 名片</button>
               <button id="btn-copy-summary" type="button" class="px-4 py-2.5 rounded-lg bg-slate-800 text-white text-sm font-bold hover:bg-slate-900 shadow-sm">📋 複製純文字摘要</button>
             </div>
             <p class="text-[11px] leading-relaxed text-slate-500">
-              💡 建議以「<strong>檔案</strong>」方式傳送可保留最高準確度；若不慎被通訊軟體壓縮成照片，系統仍會嘗試透過右下角 QR Code 自動還原。
+              💡 PNG 名片內嵌結構化資料，可直接於「上傳名片彙整 Excel」分頁批次讀取（建議以「檔案」傳送原檔，避免被通訊軟體壓縮清除內嵌資料）。
             </p>
           </div>
         </aside>
@@ -657,21 +695,34 @@ export function mountAppController(root: HTMLElement): void {
         showToast('請先填寫姓名再匯出 CSV', 'warn');
         return;
       }
-      const csv = buildCSVFromCards([cardData]);
-      triggerCSVDownload(csv, `${cardData.name.trim()}_空檔名片.csv`);
-      showToast('已匯出 CSV 檔案', 'success');
+      const conflicts = detectSlotOverlaps(cardData.slots);
+      if (conflicts.length > 0) {
+        overlapModalConflicts = conflicts;
+        pendingOverlapAction = 'export-csv';
+        renderModals();
+        return;
+      }
+      executeExportSingleCsv();
     });
 
     tabCreateEl.querySelector('#btn-load-sample')?.addEventListener('click', () => {
       cardData = deepCloneCard(SAMPLE_CARD_DATA);
-      renderCreateTab();
+      renderCreateTab(true);
       showToast('已載入「王大寶」範例資料', 'info');
     });
 
     tabCreateEl.querySelector('#btn-reset-empty')?.addEventListener('click', () => {
       cardData = { v: 2, name: '', org: '', phone: '', tags: [], slots: [createEmptySlot()] };
-      renderCreateTab();
+      lastOverlapSignature = '';
+      renderCreateTab(false);
       showToast('已清空表單', 'info');
+    });
+
+    tabCreateEl.querySelector('#btn-restore-default-tags')?.addEventListener('click', () => {
+      availableTags = Array.from(new Set([...DEFAULT_TAGS, ...availableTags]));
+      saveAvailableTags(availableTags);
+      renderCreateTab(false);
+      showToast('已還原全部預設標籤', 'success');
     });
 
     // Basic fields
@@ -691,20 +742,20 @@ export function mountAppController(root: HTMLElement): void {
       updatePreviewCanvas();
     });
 
-    // Add custom tag
+    // Add tag
     const newTagInput = tabCreateEl.querySelector<HTMLInputElement>('#input-new-tag');
     const handleAddTag = () => {
       const val = (newTagInput?.value || '').trim();
       if (!val) return;
-      const existing = getAllAvailableTags();
+      const existing = getAllDisplayTags();
       if (existing.includes(val)) {
         showToast(`標籤「${val}」已存在，請勿重複新增`, 'warn');
         return;
       }
-      customTags.push(val);
-      saveCustomTags(customTags);
+      availableTags.push(val);
+      saveAvailableTags(availableTags);
       cardData.tags.push(val);
-      renderCreateTab();
+      renderCreateTab(false);
       showToast(`已新增並勾選標籤「${val}」`, 'success');
     };
     tabCreateEl.querySelector('#btn-add-tag')?.addEventListener('click', handleAddTag);
@@ -718,7 +769,7 @@ export function mountAppController(root: HTMLElement): void {
     // Add slot
     tabCreateEl.querySelector('#btn-add-slot')?.addEventListener('click', () => {
       cardData.slots.push(createEmptySlot());
-      renderCreateTab();
+      renderCreateTab(true);
     });
 
     // Download PNG
@@ -735,34 +786,14 @@ export function mountAppController(root: HTMLElement): void {
           return;
         }
       }
-      updatePreviewCanvas();
-      previewCanvas.toBlob((blob) => {
-        if (!blob) {
-          showToast('匯出圖片失敗', 'error');
-          return;
-        }
-        blob
-          .arrayBuffer()
-          .then((buf) => {
-            const rawBytes = new Uint8Array(buf);
-            const payloadObj = normalizeCardData({ ...cardData, updatedAt: new Date().toISOString() });
-            const injected = injectPngITXt(rawBytes, METADATA_KEY, JSON.stringify(payloadObj));
-            const outBlob = new Blob([injected], { type: 'image/png' });
-            const url = URL.createObjectURL(outBlob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `${cardData.name.trim()}_空檔名片.png`;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-            showToast(`已下載「${cardData.name.trim()}_空檔名片.png」`, 'success');
-          })
-          .catch((err) => {
-            console.error(err);
-            showToast('寫入 PNG Metadata 失敗', 'error');
-          });
-      }, 'image/png');
+      const conflicts = detectSlotOverlaps(cardData.slots);
+      if (conflicts.length > 0) {
+        overlapModalConflicts = conflicts;
+        pendingOverlapAction = 'download-png';
+        renderModals();
+        return;
+      }
+      executeDownloadPng();
     });
 
     // Copy summary
@@ -788,18 +819,24 @@ export function mountAppController(root: HTMLElement): void {
           } else {
             cardData.tags.push(tag);
           }
-          renderCreateTab();
-        } else if (action === 'edit-custom-tag') {
-          editingCustomTagIndex = Number(el.dataset.cidx);
+          renderCreateTab(false);
+        } else if (action === 'edit-tag') {
+          editingTagIndex = Number(el.dataset.tidx);
           renderModals();
-        } else if (action === 'delete-custom-tag') {
-          const cidx = Number(el.dataset.cidx);
-          const removed = customTags[cidx];
-          customTags.splice(cidx, 1);
-          saveCustomTags(customTags);
+        } else if (action === 'delete-tag') {
+          const tidx = Number(el.dataset.tidx);
+          const removed = availableTags[tidx];
+          if (removed === undefined) return;
+          availableTags.splice(tidx, 1);
+          saveAvailableTags(availableTags);
           cardData.tags = cardData.tags.filter((t) => t !== removed);
-          renderCreateTab();
-          showToast(`已刪除自訂標籤「${removed}」`, 'info');
+          renderCreateTab(false);
+          showToast(`已刪除標籤「${removed}」`, 'info');
+        } else if (action === 'remove-imported-tag') {
+          const tag = el.dataset.tag || '';
+          cardData.tags = cardData.tags.filter((t) => t !== tag);
+          renderCreateTab(false);
+          showToast(`已移除標籤「${tag}」`, 'info');
         } else if (action === 'slot-type') {
           const t = el.dataset.type === 'dates' ? 'dates' : 'weekly';
           cardData.slots[idx].scheduleType = t;
@@ -808,21 +845,21 @@ export function mountAppController(root: HTMLElement): void {
           } else if (t === 'weekly' && cardData.slots[idx].days.length === 0) {
             cardData.slots[idx].days = ['星期一'];
           }
-          renderCreateTab();
+          renderCreateTab(true);
         } else if (action === 'slot-duplicate') {
           const copy = normalizeSlot(cardData.slots[idx]);
           cardData.slots.splice(idx + 1, 0, copy);
-          renderCreateTab();
+          renderCreateTab(true);
         } else if (action === 'slot-delete') {
           cardData.slots.splice(idx, 1);
-          renderCreateTab();
+          renderCreateTab(true);
         } else if (action === 'toggle-day') {
           const day = el.dataset.day || '';
           const arr = cardData.slots[idx].days;
           cardData.slots[idx].days = arr.includes(day)
             ? arr.filter((d) => d !== day)
             : sortDays([...arr, day]);
-          renderCreateTab();
+          renderCreateTab(true);
         } else if (action === 'day-preset') {
           const p = el.dataset.preset;
           if (p === 'weekdays') cardData.slots[idx].days = ['星期一', '星期二', '星期三', '星期四', '星期五'];
@@ -830,13 +867,13 @@ export function mountAppController(root: HTMLElement): void {
           else if (p === 'tt') cardData.slots[idx].days = ['星期二', '星期四'];
           else if (p === 'weekend') cardData.slots[idx].days = ['星期六', '星期日'];
           else if (p === 'all') cardData.slots[idx].days = [...DAYS_LIST];
-          renderCreateTab();
+          renderCreateTab(true);
         } else if (action === 'add-date') {
           const picker = tabCreateEl.querySelector<HTMLInputElement>(`#slot-date-picker-${idx}`);
           const dVal = picker?.value || '';
           if (dVal && !cardData.slots[idx].dates.includes(dVal)) {
             cardData.slots[idx].dates = sortDates([...cardData.slots[idx].dates, dVal]);
-            renderCreateTab();
+            renderCreateTab(true);
           } else if (dVal) {
             showToast(`已包含日期 ${formatDateDisplay(dVal)}`, 'info');
           }
@@ -845,24 +882,24 @@ export function mountAppController(root: HTMLElement): void {
           const dVal = getOffsetDateISO(offset);
           if (!cardData.slots[idx].dates.includes(dVal)) {
             cardData.slots[idx].dates = sortDates([...cardData.slots[idx].dates, dVal]);
-            renderCreateTab();
+            renderCreateTab(true);
           } else {
             showToast(`已包含日期 ${formatDateDisplay(dVal)}`, 'info');
           }
         } else if (action === 'remove-date') {
           const dVal = el.dataset.date || '';
           cardData.slots[idx].dates = cardData.slots[idx].dates.filter((d) => d !== dVal);
-          renderCreateTab();
+          renderCreateTab(true);
         } else if (action === 'toggle-area') {
           const area = el.dataset.area || '';
           const arr = cardData.slots[idx].areas;
           cardData.slots[idx].areas = arr.includes(area)
             ? arr.filter((a) => a !== area)
             : [...arr, area];
-          renderCreateTab();
+          renderCreateTab(false);
         } else if (action === 'clear-areas') {
           cardData.slots[idx].areas = [];
-          renderCreateTab();
+          renderCreateTab(false);
         }
       });
     });
@@ -874,7 +911,7 @@ export function mountAppController(root: HTMLElement): void {
         const dVal = picker.value;
         if (dVal && cardData.slots[idx] && !cardData.slots[idx].dates.includes(dVal)) {
           cardData.slots[idx].dates = sortDates([...cardData.slots[idx].dates, dVal]);
-          renderCreateTab();
+          renderCreateTab(true);
           showToast(`已新增日期 ${formatDateDisplay(dVal)}`, 'success');
         }
       });
@@ -888,6 +925,10 @@ export function mountAppController(root: HTMLElement): void {
       el.addEventListener(evt, () => {
         if (field === 'endTime' || field === 'nextTime') {
           cardData.slots[idx][field] = el.value;
+          const norm = normalizeTimeString(el.value);
+          if (norm.ok && norm.value) {
+            notifyIfOverlapsChanged(false);
+          }
         } else if (field === 'endDist' || field === 'endRoad' || field === 'nextDist' || field === 'nextRoad') {
           cardData.slots[idx][field] = el.value;
         }
@@ -898,10 +939,8 @@ export function mountAppController(root: HTMLElement): void {
           const norm = normalizeTimeString(el.value);
           if (norm.ok) {
             cardData.slots[idx][field] = norm.value;
-            renderCreateTab();
-          } else {
-            renderCreateTab();
           }
+          renderCreateTab(true);
         });
       }
     });
@@ -911,7 +950,7 @@ export function mountAppController(root: HTMLElement): void {
       const field = sel.dataset.slotSelectTime as 'endTime' | 'nextTime';
       sel.addEventListener('change', () => {
         cardData.slots[idx][field] = sel.value;
-        renderCreateTab();
+        renderCreateTab(true);
       });
     });
 
@@ -924,7 +963,7 @@ export function mountAppController(root: HTMLElement): void {
           cardData.slots[idx].nextDist = '';
           cardData.slots[idx].nextRoad = '';
         }
-        renderCreateTab();
+        renderCreateTab(true);
       });
     });
   }
@@ -936,11 +975,8 @@ export function mountAppController(root: HTMLElement): void {
     const res = await parseCardImageFile(file);
     if (res.ok && res.data) {
       cardData = deepCloneCard(res.data);
-      renderCreateTab();
-      showToast(
-        `已匯入「${res.data.name}」（來源：${res.source === 'metadata' ? 'Metadata' : 'QR Code 備援'}）`,
-        'success',
-      );
+      renderCreateTab(true);
+      showToast(`已匯入「${res.data.name}」（來源：PNG Metadata）`, 'success');
     } else {
       showToast(res.reason || '無法讀取此圖片', 'error');
     }
@@ -958,7 +994,7 @@ export function mountAppController(root: HTMLElement): void {
       }
       if (cards.length === 1) {
         cardData = deepCloneCard(cards[0]);
-        renderCreateTab();
+        renderCreateTab(true);
         showToast(`已帶入「${cards[0].name}」`, 'success');
       } else {
         pendingCSVCards = cards;
@@ -1023,21 +1059,21 @@ export function mountAppController(root: HTMLElement): void {
             name: '',
           });
         }
-      } else if (lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+      } else if (lower.endsWith('.png')) {
         const res = await parseCardImageFile(file);
         if (res.ok && res.data && res.source) {
           upsertBatchRecord(res.data, res.source, file.name);
           parseLogs.unshift({
             filename: file.name,
             ok: true,
-            statusText: res.source === 'metadata' ? '成功（Metadata）' : '成功（QR Code 備援）',
+            statusText: '成功（PNG Metadata）',
             name: res.data.name,
           });
         } else {
           parseLogs.unshift({
             filename: file.name,
             ok: false,
-            statusText: res.reason || '讀取失敗（圖片過於模糊或非本網站產出）',
+            statusText: res.reason || '讀取失敗（非本網站產出的原始 PNG 檔）',
             name: '',
           });
         }
@@ -1045,7 +1081,7 @@ export function mountAppController(root: HTMLElement): void {
         parseLogs.unshift({
           filename: file.name,
           ok: false,
-          statusText: '讀取失敗（不支援的副檔名）',
+          statusText: '讀取失敗（僅支援 .png 與 .csv 檔案）',
           name: '',
         });
       }
@@ -1104,8 +1140,8 @@ export function mountAppController(root: HTMLElement): void {
       <div class="space-y-4">
         <div id="batch-drop-zone" class="bg-white rounded-xl border-2 border-dashed border-slate-300 p-7 text-center transition cursor-pointer hover:border-teal-600 hover:bg-teal-50/40">
           <div class="text-3xl mb-2">📂</div>
-          <div class="text-base font-black text-slate-900">拖曳或點擊選取多張名片圖檔 / CSV 檔案</div>
-          <p class="text-xs text-slate-500 mt-1">支援 .png、.jpg、.jpeg（優先讀取 PNG Metadata，失敗自動切換右下角 QR Code 備援）與標準 .csv 批次匯入</p>
+          <div class="text-base font-black text-slate-900">拖曳或點擊選取多張 PNG 名片檔 / CSV 檔案</div>
+          <p class="text-xs text-slate-500 mt-1">支援本系統產出之原始 .png 名片檔（內嵌 Metadata）與標準 .csv 批次匯入</p>
           <button id="btn-pick-batch-files" type="button" class="mt-3 px-4 py-2 rounded-lg bg-teal-700 text-white text-sm font-bold hover:bg-teal-800">選擇檔案</button>
         </div>
 
@@ -1189,10 +1225,8 @@ export function mountAppController(root: HTMLElement): void {
                           const areas = getRecordUniqueAreas(rec);
                           const srcLabel =
                             rec.source === 'metadata'
-                              ? `<span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-xs font-bold">Metadata</span>`
-                              : rec.source === 'qrcode'
-                                ? `<span class="px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-xs font-bold">QR 備援</span>`
-                                : `<span class="px-2 py-0.5 rounded bg-sky-100 text-sky-800 text-xs font-bold">CSV</span>`;
+                              ? `<span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-xs font-bold">PNG</span>`
+                              : `<span class="px-2 py-0.5 rounded bg-sky-100 text-sky-800 text-xs font-bold">CSV</span>`;
                           return `
                             <tr class="hover:bg-slate-50">
                               <td class="px-4 py-3 font-black text-slate-900">${escapeHtml(d.name)}</td>
@@ -1361,7 +1395,7 @@ export function mountAppController(root: HTMLElement): void {
         } else if (act === 'edit') {
           cardData = deepCloneCard(rec.data);
           switchTab('create');
-          renderCreateTab();
+          renderCreateTab(true);
           showToast(`已將「${rec.data.name}」帶入編輯器`, 'success');
         } else if (act === 'delete') {
           batchRecords = batchRecords.filter((r) => r.id !== id);
@@ -1372,285 +1406,45 @@ export function mountAppController(root: HTMLElement): void {
     });
   }
 
-  // Tab 3 Google Maps + Grounding
-  async function ensureMapInitialized(): Promise<void> {
-    const mapContainer = tabMapEl.querySelector<HTMLElement>('#gmp-map-canvas');
-    if (!mapContainer) return;
-
-    if (mapInstance) {
-      // Re-attach map div if tab re-rendered
-      if (mapInstance.getDiv() !== mapContainer) {
-        mapContainer.replaceWith(mapInstance.getDiv());
-      }
+  function renderModals(): void {
+    if (overlapModalConflicts && overlapModalConflicts.length > 0) {
+      const actionLabel = pendingOverlapAction === 'export-csv' ? '匯出 CSV' : '下載 PNG 名片';
+      modalContainer.innerHTML = `
+        <div class="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div class="bg-white rounded-2xl shadow-2xl max-w-lg w-full p-5 space-y-4 border-2 border-amber-400">
+            <div class="flex items-start gap-2.5">
+              <span class="text-2xl leading-none">⚠️</span>
+              <div>
+                <h3 class="text-base font-black text-amber-950">偵測到時段重疊提醒</h3>
+                <p class="text-xs text-slate-600 mt-0.5">以下空檔時段在相同星期或日期有時間衝突，建議先返回修正後再${actionLabel}：</p>
+              </div>
+            </div>
+            <div class="rounded-xl border border-amber-200 bg-amber-50 p-3 space-y-1.5 text-xs font-bold text-amber-950 max-h-56 overflow-y-auto">
+              ${overlapModalConflicts.map((c) => `<div>• ${escapeHtml(c.message)}</div>`).join('')}
+            </div>
+            <div class="flex flex-wrap justify-end gap-2 pt-1">
+              <button id="btn-overlap-continue" type="button" class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-bold hover:bg-slate-100">忽略提醒仍要${actionLabel}</button>
+              <button id="btn-overlap-cancel" type="button" class="px-4 py-2 rounded-lg bg-amber-600 text-white text-xs font-bold hover:bg-amber-700">返回修改（建議）</button>
+            </div>
+          </div>
+        </div>
+      `;
+      modalContainer.querySelector('#btn-overlap-cancel')?.addEventListener('click', () => {
+        overlapModalConflicts = null;
+        pendingOverlapAction = null;
+        renderModals();
+      });
+      modalContainer.querySelector('#btn-overlap-continue')?.addEventListener('click', () => {
+        const act = pendingOverlapAction;
+        overlapModalConflicts = null;
+        pendingOverlapAction = null;
+        renderModals();
+        if (act === 'download-png') executeDownloadPng();
+        else if (act === 'export-csv') executeExportSingleCsv();
+      });
       return;
     }
 
-    if (mapInitializing) return;
-    mapInitializing = true;
-    mapError = '';
-    try {
-      mapInstance = await initCaregiverMap(mapContainer);
-    } catch (err) {
-      mapError = err instanceof Error ? err.message : 'Google 地圖載入失敗';
-      const errBox = tabMapEl.querySelector<HTMLElement>('#map-init-error');
-      if (errBox) {
-        errBox.classList.remove('hidden');
-        errBox.textContent = mapError;
-      }
-    } finally {
-      mapInitializing = false;
-    }
-  }
-
-  function renderMapTab(): void {
-    const existingMapDiv = mapInstance?.getDiv() || null;
-
-    const evalCardsHtml =
-      routeEvaluations.length === 0
-        ? `<div class="text-xs text-slate-500 py-4 text-center">點擊「評估目前名片銜接路線」即可在左側地圖繪製各時段移動路徑並比對空檔時間。</div>`
-        : routeEvaluations
-            .map((ev) => {
-              const badgeCls =
-                ev.feasibility === 'comfortable'
-                  ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
-                  : ev.feasibility === 'tight'
-                    ? 'bg-amber-100 text-amber-800 border-amber-200'
-                    : ev.feasibility === 'overdue'
-                      ? 'bg-rose-100 text-rose-800 border-rose-200'
-                      : 'bg-slate-100 text-slate-700 border-slate-200';
-              return `
-                <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-xs">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="font-black text-slate-900">時段 ${ev.slotIndex + 1}（${escapeHtml(ev.travelMode)}）</span>
-                    <span class="px-2 py-0.5 rounded-full border font-bold ${badgeCls}">${escapeHtml(ev.feasibilityLabel)}</span>
-                  </div>
-                  <div class="text-slate-600">${escapeHtml(ev.origin)} ➔ ${escapeHtml(ev.destination)}</div>
-                  <div class="flex flex-wrap gap-3 font-bold text-slate-800">
-                    <span>車程：${escapeHtml(ev.durationText)}</span>
-                    <span>距離：${escapeHtml(ev.distanceText)}</span>
-                    ${ev.gapMinutes !== null ? `<span>名片空檔：${ev.gapMinutes} 分鐘</span>` : ''}
-                  </div>
-                </div>
-              `;
-            })
-            .join('');
-
-    tabMapEl.innerHTML = `
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div class="lg:col-span-7 space-y-4">
-          <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 class="text-sm font-black text-slate-900 border-l-4 border-teal-600 pl-2.5">
-                  目前名片路線銜接評估（${escapeHtml(cardData.name || '未填姓名')}）
-                </h2>
-                <p class="text-[11px] text-slate-500 mt-0.5">採用 Google Routes API 計算各時段起訖距離與時間，自動比對空檔寬裕度</p>
-              </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <select id="select-travel-mode" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold">
-                  <option value="TWO_WHEELER"${travelMode === 'TWO_WHEELER' ? ' selected' : ''}>機車</option>
-                  <option value="DRIVING"${travelMode === 'DRIVING' ? ' selected' : ''}>汽車</option>
-                  <option value="TRANSIT"${travelMode === 'TRANSIT' ? ' selected' : ''}>大眾運輸</option>
-                  <option value="WALKING"${travelMode === 'WALKING' ? ' selected' : ''}>步行</option>
-                </select>
-                <button id="btn-eval-routes" type="button" class="px-3.5 py-1.5 rounded-lg bg-teal-700 text-white text-xs font-bold hover:bg-teal-800 disabled:opacity-50" ${isEvaluatingRoutes ? 'disabled' : ''}>
-                  ${isEvaluatingRoutes ? '計算中…' : '評估目前名片銜接路線'}
-                </button>
-              </div>
-            </div>
-
-            <div id="map-init-error" class="${mapError ? '' : 'hidden'} rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700">
-              ${escapeHtml(mapError)}
-            </div>
-
-            <div id="gmp-map-canvas" class="w-full h-[420px] rounded-xl border border-slate-200 bg-slate-100 overflow-hidden"></div>
-
-            ${
-              routeErrors.length > 0
-                ? `<div class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-0.5">${routeErrors.map((e) => `<div>• ${escapeHtml(e)}</div>`).join('')}</div>`
-                : ''
-            }
-            <div class="space-y-2">${evalCardsHtml}</div>
-          </div>
-        </div>
-
-        <div class="lg:col-span-5 space-y-4">
-          <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
-            <h2 class="text-sm font-black text-slate-900 border-l-4 border-sky-600 pl-2.5">Google 地圖周邊長照資源</h2>
-            <p class="text-[11px] text-slate-500">結合 Google Maps 即時地點資訊，查詢鄰近長照機構、日照中心或交通地標。</p>
-            <div class="flex gap-2">
-              <input id="input-maps-grounding" type="text" value="${escapeHtml(mapsGroundingQuery)}"
-                class="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-sm" placeholder="輸入欲查詢的地區與資源類型" />
-              <button id="btn-maps-grounding" type="button" class="px-3.5 py-2 rounded-lg bg-sky-700 text-white text-xs font-bold hover:bg-sky-800 whitespace-nowrap disabled:opacity-50" ${isLoadingMapsGrounding ? 'disabled' : ''}>
-                ${isLoadingMapsGrounding ? '查詢中…' : '查詢'}
-              </button>
-            </div>
-            ${
-              mapsGroundingError
-                ? `<div class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 font-bold">${escapeHtml(mapsGroundingError)}</div>`
-                : ''
-            }
-            ${
-              mapsGroundingResult
-                ? `
-                  <div class="space-y-2.5">
-                    <div class="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs leading-relaxed text-slate-800 whitespace-pre-wrap">${escapeHtml(mapsGroundingResult.text)}</div>
-                    ${
-                      mapsGroundingResult.places.length > 0
-                        ? `
-                          <div class="space-y-1.5">
-                            <div class="text-xs font-black text-slate-700">Google 地圖驗證地點來源：</div>
-                            ${mapsGroundingResult.places
-                              .map(
-                                (p) => `
-                                <a href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer"
-                                  class="block rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs font-bold text-sky-900 hover:bg-sky-100">
-                                  📍 ${escapeHtml(p.name || '開啟 Google 地圖地點')} ↗
-                                </a>
-                              `,
-                              )
-                              .join('')}
-                          </div>
-                        `
-                        : ''
-                    }
-                  </div>
-                `
-                : ''
-            }
-          </div>
-
-          <div class="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
-            <h2 class="text-sm font-black text-slate-900 border-l-4 border-indigo-600 pl-2.5">長照補助與交通即時情報（Google 搜尋）</h2>
-            <p class="text-[11px] text-slate-500">透過即時搜尋查核最新長照政策、補助標準、停班停課或道路施工資訊。</p>
-            <div class="flex gap-2">
-              <input id="input-search-grounding" type="text" value="${escapeHtml(searchGroundingQuery)}"
-                class="flex-1 px-3 py-2 rounded-lg border border-slate-300 text-sm" placeholder="輸入搜尋關鍵字" />
-              <button id="btn-search-grounding" type="button" class="px-3.5 py-2 rounded-lg bg-indigo-700 text-white text-xs font-bold hover:bg-indigo-800 whitespace-nowrap disabled:opacity-50" ${isLoadingSearchGrounding ? 'disabled' : ''}>
-                ${isLoadingSearchGrounding ? '搜尋中…' : '搜尋'}
-              </button>
-            </div>
-            ${
-              searchGroundingError
-                ? `<div class="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 font-bold">${escapeHtml(searchGroundingError)}</div>`
-                : ''
-            }
-            ${
-              searchGroundingResult
-                ? `
-                  <div class="space-y-2.5">
-                    <div class="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs leading-relaxed text-slate-800 whitespace-pre-wrap">${escapeHtml(searchGroundingResult.text)}</div>
-                    ${
-                      searchGroundingResult.sources.length > 0
-                        ? `
-                          <div class="space-y-1">
-                            <div class="text-xs font-black text-slate-700">參考網頁來源：</div>
-                            <ul class="space-y-1">
-                              ${searchGroundingResult.sources
-                                .map(
-                                  (s) => `
-                                  <li>
-                                    <a href="${escapeHtml(s.url)}" target="_blank" rel="noopener noreferrer"
-                                      class="text-xs text-indigo-700 hover:underline font-medium break-all">
-                                      🔗 ${escapeHtml(s.title || s.url)}
-                                    </a>
-                                  </li>
-                                `,
-                                )
-                                .join('')}
-                            </ul>
-                          </div>
-                        `
-                        : ''
-                    }
-                  </div>
-                `
-                : ''
-            }
-          </div>
-        </div>
-      </div>
-    `;
-
-    // Re-attach live Google Map DOM element if already created
-    if (existingMapDiv) {
-      const placeholder = tabMapEl.querySelector('#gmp-map-canvas');
-      if (placeholder) {
-        existingMapDiv.className = 'w-full h-[420px] rounded-xl border border-slate-200 bg-slate-100 overflow-hidden';
-        placeholder.replaceWith(existingMapDiv);
-      }
-    }
-
-    tabMapEl.querySelector<HTMLSelectElement>('#select-travel-mode')?.addEventListener('change', (e) => {
-      travelMode = (e.target as HTMLSelectElement).value as CaregiverTravelMode;
-    });
-
-    tabMapEl.querySelector('#btn-eval-routes')?.addEventListener('click', async () => {
-      await ensureMapInitialized();
-      if (!mapInstance) return;
-      isEvaluatingRoutes = true;
-      renderMapTab();
-      const summary = await evaluateAndRenderRoutes(mapInstance, cardData.slots, travelMode);
-      routeEvaluations = summary.evaluations;
-      routeErrors = summary.errors;
-      isEvaluatingRoutes = false;
-      renderMapTab();
-    });
-
-    const mapsInput = tabMapEl.querySelector<HTMLInputElement>('#input-maps-grounding');
-    mapsInput?.addEventListener('input', () => {
-      mapsGroundingQuery = mapsInput.value;
-    });
-    tabMapEl.querySelector('#btn-maps-grounding')?.addEventListener('click', async () => {
-      const q = mapsGroundingQuery.trim();
-      if (!q) return;
-      isLoadingMapsGrounding = true;
-      mapsGroundingError = '';
-      renderMapTab();
-
-      let coords: { latitude: number; longitude: number } | null = null;
-      try {
-        if ('geolocation' in navigator) {
-          coords = await new Promise<{ latitude: number; longitude: number } | null>((resolve) => {
-            navigator.geolocation.getCurrentPosition(
-              (pos) =>
-                resolve({ latitude: pos.coords.latitude, longitude: pos.coords.longitude }),
-              () => resolve(null),
-              { timeout: 3000 },
-            );
-          });
-        }
-        mapsGroundingResult = await queryMapsGrounding(q, coords);
-      } catch (err) {
-        mapsGroundingError = err instanceof Error ? err.message : '地圖情報查詢失敗';
-      } finally {
-        isLoadingMapsGrounding = false;
-        renderMapTab();
-      }
-    });
-
-    const searchInput = tabMapEl.querySelector<HTMLInputElement>('#input-search-grounding');
-    searchInput?.addEventListener('input', () => {
-      searchGroundingQuery = searchInput.value;
-    });
-    tabMapEl.querySelector('#btn-search-grounding')?.addEventListener('click', async () => {
-      const q = searchGroundingQuery.trim();
-      if (!q) return;
-      isLoadingSearchGrounding = true;
-      searchGroundingError = '';
-      renderMapTab();
-      try {
-        searchGroundingResult = await querySearchGrounding(q);
-      } catch (err) {
-        searchGroundingError = err instanceof Error ? err.message : '搜尋失敗';
-      } finally {
-        isLoadingSearchGrounding = false;
-        renderMapTab();
-      }
-    });
-  }
-
-  function renderModals(): void {
     if (pendingCSVCards) {
       modalContainer.innerHTML = `
         <div class="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
@@ -1682,7 +1476,7 @@ export function mountAppController(root: HTMLElement): void {
             cardData = deepCloneCard(pendingCSVCards[idx]);
             pendingCSVCards = null;
             renderModals();
-            renderCreateTab();
+            renderCreateTab(true);
             showToast(`已帶入「${cardData.name}」`, 'success');
           }
         });
@@ -1750,18 +1544,18 @@ export function mountAppController(root: HTMLElement): void {
         detailRecordId = null;
         renderModals();
         switchTab('create');
-        renderCreateTab();
+        renderCreateTab(true);
         showToast(`已將「${d.name}」帶入編輯器`, 'success');
       });
       return;
     }
 
-    if (editingCustomTagIndex !== null) {
-      const oldTag = customTags[editingCustomTagIndex] ?? '';
+    if (editingTagIndex !== null) {
+      const oldTag = availableTags[editingTagIndex] ?? '';
       modalContainer.innerHTML = `
         <div class="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div class="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-5 space-y-4">
-            <h3 class="text-base font-black text-slate-900">編輯自訂標籤</h3>
+            <h3 class="text-base font-black text-slate-900">編輯標籤</h3>
             <input id="input-edit-tag-val" type="text" value="${escapeHtml(oldTag)}"
               class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500" />
             <div class="flex justify-end gap-2">
@@ -1772,25 +1566,25 @@ export function mountAppController(root: HTMLElement): void {
         </div>
       `;
       modalContainer.querySelector('#btn-close-modal')?.addEventListener('click', () => {
-        editingCustomTagIndex = null;
+        editingTagIndex = null;
         renderModals();
       });
       modalContainer.querySelector('#btn-save-edit-tag')?.addEventListener('click', () => {
         const input = modalContainer.querySelector<HTMLInputElement>('#input-edit-tag-val');
         const nextVal = (input?.value || '').trim();
-        if (!nextVal || editingCustomTagIndex === null) return;
-        const allOthers = getAllAvailableTags().filter((t) => t !== oldTag);
+        if (!nextVal || editingTagIndex === null) return;
+        const allOthers = getAllDisplayTags().filter((t) => t !== oldTag);
         if (allOthers.includes(nextVal)) {
           showToast(`標籤「${nextVal}」已存在`, 'warn');
           return;
         }
-        customTags[editingCustomTagIndex] = nextVal;
-        saveCustomTags(customTags);
+        availableTags[editingTagIndex] = nextVal;
+        saveAvailableTags(availableTags);
         cardData.tags = cardData.tags.map((t) => (t === oldTag ? nextVal : t));
-        editingCustomTagIndex = null;
+        editingTagIndex = null;
         renderModals();
-        renderCreateTab();
-        showToast('已更新自訂標籤', 'success');
+        renderCreateTab(false);
+        showToast('已更新標籤', 'success');
       });
       return;
     }
@@ -1799,6 +1593,6 @@ export function mountAppController(root: HTMLElement): void {
   }
 
   // Initial render
-  renderCreateTab();
+  renderCreateTab(false);
   updateBatchBadge();
 }
