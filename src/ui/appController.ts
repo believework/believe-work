@@ -18,7 +18,9 @@ import type {
   TimeSlot,
 } from '../types';
 import {
+  decodeCardFromHash,
   detectSlotOverlaps,
+  encodeCardToHash,
   escapeHtml,
   formatDateDisplay,
   formatDuration,
@@ -210,6 +212,52 @@ export function mountAppController(root: HTMLElement): void {
   let lastOverlapSignature = '';
   const inLineBrowser = isLineInAppBrowser();
   const inMobileBrowser = isMobileOrInAppBrowser();
+  let autoDownloadPngOnReady = false;
+
+  // Restore card data handed off via client-side URL hash (e.g. from LINE to Safari/Chrome)
+  try {
+    const rawHash = (window.location.hash || '').replace(/^#/, '');
+    if (rawHash) {
+      const hashParams = new URLSearchParams(rawHash);
+      const encodedCard = hashParams.get('card');
+      if (encodedCard) {
+        const restored = decodeCardFromHash(encodedCard);
+        if (restored) {
+          cardData = deepCloneCard(restored);
+          if (hashParams.get('auto') === 'png' && !inLineBrowser) {
+            autoDownloadPngOnReady = true;
+          }
+        }
+      }
+    }
+    if (!inLineBrowser) {
+      const cleanUrl = new URL(window.location.href);
+      let changed = false;
+      if (cleanUrl.searchParams.has('openExternalBrowser')) {
+        cleanUrl.searchParams.delete('openExternalBrowser');
+        changed = true;
+      }
+      if (cleanUrl.hash && cleanUrl.hash.includes('card=')) {
+        cleanUrl.hash = '';
+        changed = true;
+      }
+      if (changed) {
+        window.history.replaceState(null, '', cleanUrl.toString());
+      }
+    }
+  } catch {
+    // Ignore URL hash parse errors
+  }
+
+  function buildExternalBrowserUrl(autoPng: boolean): string {
+    const url = new URL(window.location.href);
+    url.searchParams.set('openExternalBrowser', '1');
+    const hashParams = new URLSearchParams();
+    hashParams.set('card', encodeCardToHash(cardData));
+    if (autoPng) hashParams.set('auto', 'png');
+    url.hash = hashParams.toString();
+    return url.toString();
+  }
 
   // Tab 2 state
   let batchRecords: BatchRecord[] = [];
@@ -237,12 +285,15 @@ export function mountAppController(root: HTMLElement): void {
     ${
       inLineBrowser
         ? `
-          <div id="line-browser-banner" class="bg-teal-900 text-teal-50 px-4 py-2.5 text-xs border-b border-teal-700">
-            <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+          <div id="line-browser-banner" class="bg-teal-900 text-teal-50 px-4 py-3 text-xs border-b border-teal-700">
+            <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2.5">
               <div class="leading-relaxed">
-                <strong>📱 LINE 內建瀏覽器提示：</strong>點擊「產生 PNG 名片」後會直接彈出圖片，請<strong>長按圖片 → 儲存圖片</strong>即可存到相簿（若要直接下載原檔，可點選右上／右下選單「以預設瀏覽器開啟」）。
+                <strong>📱 LINE 內建瀏覽器限制提醒：</strong>LINE 內建瀏覽器會封鎖檔案下載與長按存圖，請點右側按鈕切換至 <strong>Chrome／Safari</strong> 開啟（會自動保留您目前填寫的資料）。
               </div>
-              <button id="btn-copy-page-url" type="button" class="px-2.5 py-1 rounded bg-teal-700 hover:bg-teal-600 text-white font-bold whitespace-nowrap">複製網址</button>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="btn-open-external-banner" type="button" class="px-3 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 font-black whitespace-nowrap">🚀 用外部瀏覽器開啟</button>
+                <button id="btn-copy-page-url" type="button" class="px-2.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-600 text-white font-bold whitespace-nowrap">複製含資料網址</button>
+              </div>
             </div>
           </div>
         `
@@ -297,12 +348,17 @@ export function mountAppController(root: HTMLElement): void {
   const inputImportSingleCSV = root.querySelector<HTMLInputElement>('#input-import-single-csv')!;
   const inputBatchFiles = root.querySelector<HTMLInputElement>('#input-batch-files')!;
 
+  root.querySelector('#btn-open-external-banner')?.addEventListener('click', () => {
+    window.location.href = buildExternalBrowserUrl(false);
+  });
+
   root.querySelector('#btn-copy-page-url')?.addEventListener('click', async () => {
+    const extUrl = buildExternalBrowserUrl(true);
     try {
-      await navigator.clipboard.writeText(window.location.href);
-      showToast('已複製網址，可貼到 Chrome 或 Safari 開啟', 'success');
+      await navigator.clipboard.writeText(extUrl);
+      showToast('已複製含您已填資料的網址，貼到 Chrome 或 Safari 即可直接下載 PNG', 'success', 4500);
     } catch {
-      showToast('請從瀏覽器網址列手動複製網址', 'info');
+      showToast('請點選 LINE 選單「以預設瀏覽器開啟」', 'info', 4000);
     }
   });
 
@@ -388,10 +444,24 @@ export function mountAppController(root: HTMLElement): void {
   async function executeDownloadPng(forceOpenModal = false): Promise<void> {
     try {
       const pkg = await buildFinalPngPackage();
-      if (forceOpenModal || inLineBrowser || inMobileBrowser) {
+      if (inLineBrowser) {
         generatedPngModal = pkg;
         renderModals();
-        showToast('已產生 PNG 名片圖片，請長按圖片儲存或使用分享功能', 'success', 4000);
+        showToast('LINE 內建瀏覽器封鎖直接下載，請點選「用 Chrome／Safari 開啟並下載」', 'warn', 5000);
+        return;
+      }
+      if (inMobileBrowser) {
+        // Trigger direct download AND show modal (for Safari Share Sheet / long-press fallback)
+        triggerBlobDownload(pkg.blob, pkg.filename);
+        generatedPngModal = pkg;
+        renderModals();
+        showToast('已開始下載 PNG；若手機未自動存檔，可長按下方圖片或點選分享儲存', 'success', 4500);
+        return;
+      }
+      if (forceOpenModal) {
+        generatedPngModal = pkg;
+        renderModals();
+        showToast('已產生 PNG 名片圖片', 'success');
         return;
       }
       triggerBlobDownload(pkg.blob, pkg.filename);
@@ -1556,6 +1626,7 @@ export function mountAppController(root: HTMLElement): void {
   function renderModals(): void {
     if (generatedPngModal) {
       const pkg = generatedPngModal;
+      const extUrl = buildExternalBrowserUrl(true);
       modalContainer.innerHTML = `
         <div class="fixed inset-0 z-50 bg-slate-900/75 flex items-center justify-center p-3 sm:p-4">
           <div class="bg-white rounded-2xl shadow-2xl max-w-xl w-full max-h-[92vh] overflow-y-auto p-4 sm:p-5 space-y-3.5">
@@ -1567,17 +1638,28 @@ export function mountAppController(root: HTMLElement): void {
               <button id="btn-close-png-modal" type="button" class="text-slate-500 hover:text-slate-800 font-black text-xl leading-none px-2">×</button>
             </div>
 
-            <div class="rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2.5 text-xs text-teal-950 leading-relaxed font-medium">
-              <strong>📱 手機／LINE 儲存方式：</strong>直接<strong>長按下方名片圖片</strong>，選擇「儲存圖片」即可存進手機相簿並傳送到 LINE 群組。
-              ${
-                pkg.canShareFile
-                  ? `<div class="mt-1">亦可點選下方「📤 分享／儲存 PNG 原檔」，保留完整彙整 Metadata 資料。</div>`
-                  : ''
-              }
-            </div>
+            ${
+              inLineBrowser
+                ? `
+                  <div class="rounded-xl border-2 border-amber-400 bg-amber-50 px-3.5 py-3 text-xs text-amber-950 space-y-2.5">
+                    <div class="font-black text-sm text-amber-950">⚠️ 偵測到 LINE 內建瀏覽器（會封鎖存圖與下載）</div>
+                    <p class="leading-relaxed">請點擊下方按鈕切換至手機的 <strong>Chrome / Safari</strong>，系統會<strong>自動保留您剛填好的資料</strong>並直接下載 PNG：</p>
+                    <div class="flex flex-wrap gap-2">
+                      <a id="btn-modal-open-external" href="${escapeHtml(extUrl)}" class="inline-flex items-center justify-center px-4 py-2.5 rounded-lg bg-teal-700 text-white text-xs sm:text-sm font-black hover:bg-teal-800 shadow-sm">🚀 用 Chrome／Safari 開啟並下載</a>
+                      <button id="btn-modal-copy-ext-url" type="button" class="px-3.5 py-2.5 rounded-lg border border-amber-400 bg-white text-amber-950 text-xs font-bold hover:bg-amber-100">📋 複製含資料網址</button>
+                    </div>
+                    <p class="text-[11px] text-amber-900">或點擊 LINE 畫面右上／右下角選單「<strong>以預設瀏覽器開啟</strong>」（若選單開啟後資料空白，貼上上方複製的網址即可還原）。</p>
+                  </div>
+                `
+                : `
+                  <div class="rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2.5 text-xs text-teal-950 leading-relaxed font-medium">
+                    <strong>📱 手機儲存方式：</strong>可直接<strong>長按下方名片圖片</strong>選擇「儲存到照片／下載圖片」，或點擊下方按鈕透過系統分享存檔／直接傳到 LINE。
+                  </div>
+                `
+            }
 
             <div class="rounded-xl border border-slate-200 bg-slate-100 p-2">
-              <img src="${pkg.dataUrl}" alt="${escapeHtml(pkg.filename)}" class="w-full h-auto rounded-lg shadow-sm select-none" style="-webkit-touch-callout: default;" />
+              <img src="${pkg.dataUrl}" alt="${escapeHtml(pkg.filename)}" class="w-full h-auto rounded-lg shadow-sm" style="user-select: auto; -webkit-user-select: auto; -webkit-touch-callout: default;" />
             </div>
 
             <div class="flex flex-wrap gap-2 justify-end pt-1">
@@ -1586,15 +1668,9 @@ export function mountAppController(root: HTMLElement): void {
                   ? `<button id="btn-share-png-file" type="button" class="px-4 py-2 rounded-lg bg-teal-700 text-white text-xs sm:text-sm font-bold hover:bg-teal-800">📤 分享／儲存 PNG 原檔</button>`
                   : ''
               }
-              <button id="btn-try-direct-download" type="button" class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-bold hover:bg-slate-100">⬇ 嘗試直接下載檔案</button>
+              <button id="btn-try-direct-download" type="button" class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-bold hover:bg-slate-100">⬇ 直接下載檔案</button>
               <button id="btn-close-png-modal-2" type="button" class="px-4 py-2 rounded-lg bg-slate-800 text-white text-xs sm:text-sm font-bold hover:bg-slate-900">完成關閉</button>
             </div>
-
-            ${
-              inLineBrowser
-                ? `<p class="text-[11px] text-slate-500 leading-relaxed">※ 若 LINE 內建瀏覽器限制直接下載檔案，長按上方圖片即可穩定存圖；如需下載供系統批次彙整的原始 PNG 檔，請點 LINE 右上／右下選單選擇「以預設瀏覽器開啟」。</p>`
-                : ''
-            }
           </div>
         </div>
       `;
@@ -1605,9 +1681,23 @@ export function mountAppController(root: HTMLElement): void {
       };
       modalContainer.querySelector('#btn-close-png-modal')?.addEventListener('click', close);
       modalContainer.querySelector('#btn-close-png-modal-2')?.addEventListener('click', close);
+      modalContainer.querySelector('#btn-modal-copy-ext-url')?.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(extUrl);
+          showToast('已複製含已填資料的網址，請貼到 Chrome／Safari 開啟即可下載', 'success', 4500);
+        } catch {
+          showToast('瀏覽器阻擋剪貼簿，請直接點「用 Chrome／Safari 開啟並下載」', 'warn', 4000);
+        }
+      });
       modalContainer.querySelector('#btn-try-direct-download')?.addEventListener('click', () => {
         triggerBlobDownload(pkg.blob, pkg.filename);
-        showToast('已觸發下載（若無反應請直接長按上方圖片儲存）', 'info', 4000);
+        showToast(
+          inLineBrowser
+            ? 'LINE 內建瀏覽器通常會阻擋直接下載，建議改點上方「用 Chrome／Safari 開啟並下載」'
+            : '已重新觸發下載',
+          'info',
+          4000,
+        );
       });
       modalContainer.querySelector('#btn-share-png-file')?.addEventListener('click', async () => {
         try {
@@ -1618,7 +1708,7 @@ export function mountAppController(root: HTMLElement): void {
           });
         } catch (err) {
           if ((err as { name?: string })?.name !== 'AbortError') {
-            showToast('此瀏覽器不支援直接分享檔案，請改以長按圖片儲存', 'warn');
+            showToast('此瀏覽器不支援直接分享檔案，請改以長按圖片或切換外部瀏覽器儲存', 'warn');
           }
         }
       });
@@ -1814,4 +1904,10 @@ export function mountAppController(root: HTMLElement): void {
   // Initial render
   renderCreateTab(false);
   updateBatchBadge();
+
+  if (autoDownloadPngOnReady && cardData.name.trim()) {
+    setTimeout(() => {
+      void executeDownloadPng(false);
+    }, 350);
+  }
 }
