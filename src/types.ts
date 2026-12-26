@@ -4,6 +4,7 @@ export interface TimeSlot {
   scheduleType: ScheduleType;
   days: string[];
   dates: string[];
+  noPrev: boolean;
   endTime: string;
   endDist: string;
   endRoad: string;

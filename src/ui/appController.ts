@@ -1,9 +1,11 @@
 import {
   DAYS_LIST,
   DEFAULT_TAGS,
+  LEGACY_REMOVED_DEFAULT_TAGS,
   METADATA_KEY,
   SAMPLE_CARD_DATA,
   STORAGE_AVAILABLE_TAGS,
+  STORAGE_AVAILABLE_TAGS_V2,
   STORAGE_CUSTOM_TAGS,
   TAICHUNG_DISTRICTS,
   TIME_OPTIONS,
@@ -42,26 +44,86 @@ import {
 } from '../services/csvExcel';
 
 type ActiveTab = 'create' | 'batch';
-type PendingOverlapAction = 'download-png' | 'export-csv' | null;
+type PendingOverlapAction = 'download-png' | 'preview-png-modal' | 'export-csv' | null;
+
+interface GeneratedPngModalState {
+  filename: string;
+  dataUrl: string;
+  blob: Blob;
+  canShareFile: boolean;
+}
+
+function isLineInAppBrowser(): boolean {
+  return /\bLine\//i.test(navigator.userAgent || '');
+}
+
+function isMobileOrInAppBrowser(): boolean {
+  return /Line\/|FBAN|FBAV|Instagram|MicroMessenger|Android|iPhone|iPad|iPod/i.test(
+    navigator.userAgent || '',
+  );
+}
+
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+  const blob = await new Promise<Blob | null>((resolve) => {
+    try {
+      canvas.toBlob((b) => resolve(b), 'image/png');
+    } catch {
+      resolve(null);
+    }
+  });
+  if (blob) {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  // Fallback via toDataURL for mobile WebViews where toBlob may return null
+  const dataUrl = canvas.toDataURL('image/png');
+  const base64 = dataUrl.split(',')[1] || '';
+  const binStr = atob(base64);
+  const out = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) out[i] = binStr.charCodeAt(i);
+  return out;
+}
 
 function loadAvailableTags(): string[] {
   try {
-    const rawV2 = localStorage.getItem(STORAGE_AVAILABLE_TAGS);
-    if (rawV2 !== null) {
-      const parsed = JSON.parse(rawV2);
+    const rawV3 = localStorage.getItem(STORAGE_AVAILABLE_TAGS);
+    if (rawV3 !== null) {
+      const parsed = JSON.parse(rawV3);
       if (Array.isArray(parsed)) {
         return Array.from(new Set(parsed.map(String).filter(Boolean)));
       }
     }
-    const rawLegacy = localStorage.getItem(STORAGE_CUSTOM_TAGS);
-    const legacyCustom: string[] = [];
-    if (rawLegacy) {
-      const parsedLegacy = JSON.parse(rawLegacy);
-      if (Array.isArray(parsedLegacy)) {
-        legacyCustom.push(...parsedLegacy.map(String).filter(Boolean));
+
+    // Migrate custom tags from v2/v1 while adopting updated DEFAULT_TAGS
+    const extras: string[] = [];
+    const oldKnownDefaults = new Set([...DEFAULT_TAGS, ...LEGACY_REMOVED_DEFAULT_TAGS]);
+    for (const key of [STORAGE_AVAILABLE_TAGS_V2, STORAGE_CUSTOM_TAGS]) {
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          parsed
+            .map(String)
+            .filter((t) => Boolean(t) && !oldKnownDefaults.has(t))
+            .forEach((t) => extras.push(t));
+        }
+      } catch {
+        // Ignore malformed legacy storage
       }
     }
-    return Array.from(new Set([...DEFAULT_TAGS, ...legacyCustom]));
+
+    const migrated = Array.from(new Set([...DEFAULT_TAGS, ...extras]));
+    saveAvailableTags(migrated);
+    return migrated;
   } catch {
     return [...DEFAULT_TAGS];
   }
@@ -93,6 +155,7 @@ function createEmptySlot(): TimeSlot {
     scheduleType: 'weekly',
     days: ['星期一'],
     dates: [],
+    noPrev: false,
     endTime: '',
     endDist: '',
     endRoad: '',
@@ -116,17 +179,15 @@ function buildTextSummary(data: CardData): string {
   } else {
     data.slots.forEach((s, i) => {
       const sched = formatSlotSchedule(s, true);
-      const endLoc = `${s.endDist}${s.endRoad}` || '未填地點';
+      const prevStr = s.noPrev
+        ? '我前面沒有接案'
+        : `${s.endTime || '未填時間'} ${`${s.endDist}${s.endRoad}` || '未填地點'}`;
+      const nextStr = s.noNext
+        ? '我後面沒有接案'
+        : `${s.nextTime || '未填時間'} ${`${s.nextDist}${s.nextRoad}` || '未填地點'}`;
+      const dur = !s.noPrev && !s.noNext ? formatDuration(s.endTime, s.nextTime) : '';
       lines.push(`${i + 1}. ${sched}`);
-      if (s.noNext) {
-        lines.push(`   前案結束：${s.endTime || '未填時間'} ${endLoc} ➔ 無後續行程`);
-      } else {
-        const nextLoc = `${s.nextDist}${s.nextRoad}` || '未填地點';
-        const dur = formatDuration(s.endTime, s.nextTime);
-        lines.push(
-          `   ${s.endTime || '未填時間'} ${endLoc} ➔ ${s.nextTime || '未填時間'} ${nextLoc}${dur ? `（${dur}）` : ''}`,
-        );
-      }
+      lines.push(`   ${prevStr} ➔ ${nextStr}${dur ? `（${dur}）` : ''}`);
       if (s.areas.length > 0) lines.push(`   可接區域：${s.areas.join('、')}`);
     });
   }
@@ -147,6 +208,8 @@ export function mountAppController(root: HTMLElement): void {
   let availableTags: string[] = loadAvailableTags();
   let cardData: CardData = deepCloneCard(SAMPLE_CARD_DATA);
   let lastOverlapSignature = '';
+  const inLineBrowser = isLineInAppBrowser();
+  const inMobileBrowser = isMobileOrInAppBrowser();
 
   // Tab 2 state
   let batchRecords: BatchRecord[] = [];
@@ -164,12 +227,27 @@ export function mountAppController(root: HTMLElement): void {
   let editingTagIndex: number | null = null;
   let overlapModalConflicts: SlotOverlapConflict[] | null = null;
   let pendingOverlapAction: PendingOverlapAction = null;
+  let generatedPngModal: GeneratedPngModalState | null = null;
 
   const previewCanvas = document.createElement('canvas');
   previewCanvas.className = 'w-full h-auto rounded-xl border border-slate-200 bg-white';
 
   // Build static outer shell once
   root.innerHTML = `
+    ${
+      inLineBrowser
+        ? `
+          <div id="line-browser-banner" class="bg-teal-900 text-teal-50 px-4 py-2.5 text-xs border-b border-teal-700">
+            <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2">
+              <div class="leading-relaxed">
+                <strong>📱 LINE 內建瀏覽器提示：</strong>點擊「產生 PNG 名片」後會直接彈出圖片，請<strong>長按圖片 → 儲存圖片</strong>即可存到相簿（若要直接下載原檔，可點選右上／右下選單「以預設瀏覽器開啟」）。
+              </div>
+              <button id="btn-copy-page-url" type="button" class="px-2.5 py-1 rounded bg-teal-700 hover:bg-teal-600 text-white font-bold whitespace-nowrap">複製網址</button>
+            </div>
+          </div>
+        `
+        : ''
+    }
     <div class="workspace-shell">
       <header class="bg-white border-b border-slate-200 shadow-xs shrink-0">
         <div class="max-w-7xl mx-auto px-4 py-3 flex flex-col gap-3">
@@ -219,6 +297,15 @@ export function mountAppController(root: HTMLElement): void {
   const inputImportSingleCSV = root.querySelector<HTMLInputElement>('#input-import-single-csv')!;
   const inputBatchFiles = root.querySelector<HTMLInputElement>('#input-batch-files')!;
 
+  root.querySelector('#btn-copy-page-url')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      showToast('已複製網址，可貼到 Chrome 或 Safari 開啟', 'success');
+    } catch {
+      showToast('請從瀏覽器網址列手動複製網址', 'info');
+    }
+  });
+
   function showToast(
     message: string,
     type: 'success' | 'warn' | 'error' | 'info' = 'info',
@@ -258,35 +345,61 @@ export function mountAppController(root: HTMLElement): void {
     return conflicts;
   }
 
-  function executeDownloadPng(): void {
+  function triggerBlobDownload(blob: Blob, filename: string): void {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  async function buildFinalPngPackage(): Promise<GeneratedPngModalState> {
+    if (document.fonts && document.fonts.ready) {
+      try {
+        await document.fonts.ready;
+      } catch {
+        // Ignore font wait failure
+      }
+    }
     updatePreviewCanvas();
-    previewCanvas.toBlob((blob) => {
-      if (!blob) {
-        showToast('匯出圖片失敗', 'error');
+    const rawBytes = await canvasToPngBytes(previewCanvas);
+    const payloadObj = normalizeCardData({ ...cardData, updatedAt: new Date().toISOString() });
+    const injected = injectPngITXt(rawBytes, METADATA_KEY, JSON.stringify(payloadObj));
+    const blob = new Blob([injected], { type: 'image/png' });
+    const dataUrl = `data:image/png;base64,${uint8ToBase64(injected)}`;
+    const filename = `${cardData.name.trim()}_空檔名片.png`;
+
+    let canShareFile = false;
+    try {
+      if (typeof navigator.canShare === 'function' && typeof File === 'function') {
+        const testFile = new File([blob], filename, { type: 'image/png' });
+        canShareFile = navigator.canShare({ files: [testFile] });
+      }
+    } catch {
+      canShareFile = false;
+    }
+
+    return { filename, dataUrl, blob, canShareFile };
+  }
+
+  async function executeDownloadPng(forceOpenModal = false): Promise<void> {
+    try {
+      const pkg = await buildFinalPngPackage();
+      if (forceOpenModal || inLineBrowser || inMobileBrowser) {
+        generatedPngModal = pkg;
+        renderModals();
+        showToast('已產生 PNG 名片圖片，請長按圖片儲存或使用分享功能', 'success', 4000);
         return;
       }
-      blob
-        .arrayBuffer()
-        .then((buf) => {
-          const rawBytes = new Uint8Array(buf);
-          const payloadObj = normalizeCardData({ ...cardData, updatedAt: new Date().toISOString() });
-          const injected = injectPngITXt(rawBytes, METADATA_KEY, JSON.stringify(payloadObj));
-          const outBlob = new Blob([injected], { type: 'image/png' });
-          const url = URL.createObjectURL(outBlob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `${cardData.name.trim()}_空檔名片.png`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-          showToast(`已下載「${cardData.name.trim()}_空檔名片.png」`, 'success');
-        })
-        .catch((err) => {
-          console.error(err);
-          showToast('寫入 PNG Metadata 失敗', 'error');
-        });
-    }, 'image/png');
+      triggerBlobDownload(pkg.blob, pkg.filename);
+      showToast(`已下載「${pkg.filename}」`, 'success');
+    } catch (err) {
+      console.error(err);
+      showToast('產生 PNG 名片失敗，請稍後再試', 'error');
+    }
   }
 
   function executeExportSingleCsv(): void {
@@ -446,36 +559,42 @@ export function mountAppController(root: HTMLElement): void {
             }
 
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div class="rounded-lg border border-slate-200 bg-white p-3 space-y-2">
-                <div class="text-xs font-black text-slate-700">前案結束</div>
-                <div class="grid grid-cols-2 gap-2">
+              <div class="rounded-lg border ${slot.noPrev ? 'border-emerald-200 bg-emerald-50/60' : 'border-slate-200 bg-white'} p-3 space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-black text-slate-700">前案結束</span>
+                  <label class="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-800 cursor-pointer">
+                    <input type="checkbox" data-slot-check="noPrev" data-idx="${idx}" ${slot.noPrev ? 'checked' : ''} class="rounded border-slate-300 text-emerald-700" />
+                    我前面沒有接案
+                  </label>
+                </div>
+                <div class="grid grid-cols-2 gap-2 ${slot.noPrev ? 'opacity-45 pointer-events-none' : ''}">
                   <div>
                     <label class="block text-[11px] text-slate-500 mb-1">直接輸入（如 1420）</label>
-                    <input type="text" maxlength="10" data-slot-field="endTime" data-idx="${idx}" value="${escapeHtml(slot.endTime)}" placeholder="12:00"
+                    <input type="text" maxlength="10" data-slot-field="endTime" data-idx="${idx}" value="${escapeHtml(slot.endTime)}" placeholder="12:00" ${slot.noPrev ? 'disabled' : ''}
                       class="w-full px-2.5 py-1.5 rounded-md border border-slate-300 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-teal-500" />
                   </div>
                   <div>
                     <label class="block text-[11px] text-slate-500 mb-1">5 分鐘快選</label>
-                    <select data-slot-select-time="endTime" data-idx="${idx}" class="w-full px-2 py-1.5 rounded-md border border-slate-300 text-sm bg-white">
+                    <select data-slot-select-time="endTime" data-idx="${idx}" ${slot.noPrev ? 'disabled' : ''} class="w-full px-2 py-1.5 rounded-md border border-slate-300 text-sm bg-white">
                       ${getTimeSelectOptions(slot.endTime)}
                     </select>
                   </div>
                 </div>
-                <div class="grid grid-cols-2 gap-2">
-                  <select data-slot-field="endDist" data-idx="${idx}" class="px-2 py-1.5 rounded-md border border-slate-300 text-sm bg-white">
+                <div class="grid grid-cols-2 gap-2 ${slot.noPrev ? 'opacity-45 pointer-events-none' : ''}">
+                  <select data-slot-field="endDist" data-idx="${idx}" ${slot.noPrev ? 'disabled' : ''} class="px-2 py-1.5 rounded-md border border-slate-300 text-sm bg-white">
                     ${getDistrictOptions(slot.endDist)}
                   </select>
-                  <input type="text" data-slot-field="endRoad" data-idx="${idx}" value="${escapeHtml(slot.endRoad)}" placeholder="路段（選填，如中山路）"
+                  <input type="text" data-slot-field="endRoad" data-idx="${idx}" value="${escapeHtml(slot.endRoad)}" placeholder="路段（選填，如中山路）" ${slot.noPrev ? 'disabled' : ''}
                     class="px-2.5 py-1.5 rounded-md border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-teal-500" />
                 </div>
               </div>
 
               <div class="rounded-lg border ${slot.noNext ? 'border-emerald-200 bg-emerald-50/60' : 'border-slate-200 bg-white'} p-3 space-y-2">
-                <div class="flex items-center justify-between">
+                <div class="flex items-center justify-between gap-2">
                   <span class="text-xs font-black text-slate-700">後續開始</span>
                   <label class="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-800 cursor-pointer">
                     <input type="checkbox" data-slot-check="noNext" data-idx="${idx}" ${slot.noNext ? 'checked' : ''} class="rounded border-slate-300 text-emerald-700" />
-                    無後續行程
+                    我後面沒有接案
                   </label>
                 </div>
                 <div class="grid grid-cols-2 gap-2 ${slot.noNext ? 'opacity-45 pointer-events-none' : ''}">
@@ -663,11 +782,18 @@ export function mountAppController(root: HTMLElement): void {
             </div>
             <div class="preview-canvas-wrap" id="preview-mount"></div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <button id="btn-download-png" type="button" class="px-4 py-2.5 rounded-lg bg-teal-700 text-white text-sm font-bold hover:bg-teal-800 shadow-sm">⬇ 下載 PNG 名片</button>
+              <button id="btn-download-png" type="button" class="px-4 py-2.5 rounded-lg bg-teal-700 text-white text-sm font-bold hover:bg-teal-800 shadow-sm">
+                ${inLineBrowser || inMobileBrowser ? '🖼 產生 PNG 名片圖片' : '⬇ 下載 PNG 名片'}
+              </button>
               <button id="btn-copy-summary" type="button" class="px-4 py-2.5 rounded-lg bg-slate-800 text-white text-sm font-bold hover:bg-slate-900 shadow-sm">📋 複製純文字摘要</button>
             </div>
+            ${
+              !(inLineBrowser || inMobileBrowser)
+                ? `<button id="btn-open-png-modal" type="button" class="w-full px-3 py-2 rounded-lg border border-teal-200 bg-teal-50 text-teal-800 text-xs font-bold hover:bg-teal-100">🖼 產生可右鍵／長按儲存的圖片（LINE／手機相容模式）</button>`
+                : ''
+            }
             <p class="text-[11px] leading-relaxed text-slate-500">
-              💡 PNG 名片內嵌結構化資料，可直接於「上傳名片彙整 Excel」分頁批次讀取（建議以「檔案」傳送原檔，避免被通訊軟體壓縮清除內嵌資料）。
+              💡 若在 <strong>LINE 內建瀏覽器</strong>開啟，點擊上方按鈕會直接產生名片圖檔供您<strong>長按圖片存到相簿</strong>或透過系統分享；電腦版則直接下載含內嵌 Metadata 的原始 PNG 檔。
             </p>
           </div>
         </aside>
@@ -677,6 +803,29 @@ export function mountAppController(root: HTMLElement): void {
     tabCreateEl.querySelector('#preview-mount')?.appendChild(previewCanvas);
     updatePreviewCanvas();
     bindCreateTabEvents();
+  }
+
+  function validateBeforePngAction(nameInput: HTMLInputElement | null, action: 'download-png' | 'preview-png-modal'): void {
+    if (!cardData.name.trim()) {
+      showToast('請先填寫必填欄位「姓名」', 'error');
+      nameInput?.focus();
+      return;
+    }
+    for (let i = 0; i < cardData.slots.length; i++) {
+      const errs = getSlotErrors(cardData.slots[i]);
+      if (errs.length > 0) {
+        showToast(`時段 ${i + 1} 有誤：${errs[0]}`, 'error');
+        return;
+      }
+    }
+    const conflicts = detectSlotOverlaps(cardData.slots);
+    if (conflicts.length > 0) {
+      overlapModalConflicts = conflicts;
+      pendingOverlapAction = action;
+      renderModals();
+      return;
+    }
+    void executeDownloadPng(action === 'preview-png-modal');
   }
 
   function bindCreateTabEvents(): void {
@@ -772,28 +921,13 @@ export function mountAppController(root: HTMLElement): void {
       renderCreateTab(true);
     });
 
-    // Download PNG
+    // Download / Generate PNG
     tabCreateEl.querySelector('#btn-download-png')?.addEventListener('click', () => {
-      if (!cardData.name.trim()) {
-        showToast('請先填寫必填欄位「姓名」', 'error');
-        nameInput?.focus();
-        return;
-      }
-      for (let i = 0; i < cardData.slots.length; i++) {
-        const errs = getSlotErrors(cardData.slots[i]);
-        if (errs.length > 0) {
-          showToast(`時段 ${i + 1} 有誤：${errs[0]}`, 'error');
-          return;
-        }
-      }
-      const conflicts = detectSlotOverlaps(cardData.slots);
-      if (conflicts.length > 0) {
-        overlapModalConflicts = conflicts;
-        pendingOverlapAction = 'download-png';
-        renderModals();
-        return;
-      }
-      executeDownloadPng();
+      validateBeforePngAction(nameInput, 'download-png');
+    });
+
+    tabCreateEl.querySelector('#btn-open-png-modal')?.addEventListener('click', () => {
+      validateBeforePngAction(nameInput, 'preview-png-modal');
     });
 
     // Copy summary
@@ -950,6 +1084,19 @@ export function mountAppController(root: HTMLElement): void {
       const field = sel.dataset.slotSelectTime as 'endTime' | 'nextTime';
       sel.addEventListener('change', () => {
         cardData.slots[idx][field] = sel.value;
+        renderCreateTab(true);
+      });
+    });
+
+    tabCreateEl.querySelectorAll<HTMLInputElement>('[data-slot-check="noPrev"]').forEach((chk) => {
+      const idx = Number(chk.dataset.idx);
+      chk.addEventListener('change', () => {
+        cardData.slots[idx].noPrev = chk.checked;
+        if (chk.checked) {
+          cardData.slots[idx].endTime = '';
+          cardData.slots[idx].endDist = '';
+          cardData.slots[idx].endRoad = '';
+        }
         renderCreateTab(true);
       });
     });
@@ -1407,8 +1554,79 @@ export function mountAppController(root: HTMLElement): void {
   }
 
   function renderModals(): void {
+    if (generatedPngModal) {
+      const pkg = generatedPngModal;
+      modalContainer.innerHTML = `
+        <div class="fixed inset-0 z-50 bg-slate-900/75 flex items-center justify-center p-3 sm:p-4">
+          <div class="bg-white rounded-2xl shadow-2xl max-w-xl w-full max-h-[92vh] overflow-y-auto p-4 sm:p-5 space-y-3.5">
+            <div class="flex items-start justify-between gap-2 border-b border-slate-200 pb-2.5">
+              <div>
+                <h3 class="text-base font-black text-slate-900">PNG 名片圖片已產生</h3>
+                <p class="text-xs text-slate-500 mt-0.5">${escapeHtml(pkg.filename)}</p>
+              </div>
+              <button id="btn-close-png-modal" type="button" class="text-slate-500 hover:text-slate-800 font-black text-xl leading-none px-2">×</button>
+            </div>
+
+            <div class="rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2.5 text-xs text-teal-950 leading-relaxed font-medium">
+              <strong>📱 手機／LINE 儲存方式：</strong>直接<strong>長按下方名片圖片</strong>，選擇「儲存圖片」即可存進手機相簿並傳送到 LINE 群組。
+              ${
+                pkg.canShareFile
+                  ? `<div class="mt-1">亦可點選下方「📤 分享／儲存 PNG 原檔」，保留完整彙整 Metadata 資料。</div>`
+                  : ''
+              }
+            </div>
+
+            <div class="rounded-xl border border-slate-200 bg-slate-100 p-2">
+              <img src="${pkg.dataUrl}" alt="${escapeHtml(pkg.filename)}" class="w-full h-auto rounded-lg shadow-sm select-none" style="-webkit-touch-callout: default;" />
+            </div>
+
+            <div class="flex flex-wrap gap-2 justify-end pt-1">
+              ${
+                pkg.canShareFile
+                  ? `<button id="btn-share-png-file" type="button" class="px-4 py-2 rounded-lg bg-teal-700 text-white text-xs sm:text-sm font-bold hover:bg-teal-800">📤 分享／儲存 PNG 原檔</button>`
+                  : ''
+              }
+              <button id="btn-try-direct-download" type="button" class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-slate-800 text-xs sm:text-sm font-bold hover:bg-slate-100">⬇ 嘗試直接下載檔案</button>
+              <button id="btn-close-png-modal-2" type="button" class="px-4 py-2 rounded-lg bg-slate-800 text-white text-xs sm:text-sm font-bold hover:bg-slate-900">完成關閉</button>
+            </div>
+
+            ${
+              inLineBrowser
+                ? `<p class="text-[11px] text-slate-500 leading-relaxed">※ 若 LINE 內建瀏覽器限制直接下載檔案，長按上方圖片即可穩定存圖；如需下載供系統批次彙整的原始 PNG 檔，請點 LINE 右上／右下選單選擇「以預設瀏覽器開啟」。</p>`
+                : ''
+            }
+          </div>
+        </div>
+      `;
+
+      const close = () => {
+        generatedPngModal = null;
+        renderModals();
+      };
+      modalContainer.querySelector('#btn-close-png-modal')?.addEventListener('click', close);
+      modalContainer.querySelector('#btn-close-png-modal-2')?.addEventListener('click', close);
+      modalContainer.querySelector('#btn-try-direct-download')?.addEventListener('click', () => {
+        triggerBlobDownload(pkg.blob, pkg.filename);
+        showToast('已觸發下載（若無反應請直接長按上方圖片儲存）', 'info', 4000);
+      });
+      modalContainer.querySelector('#btn-share-png-file')?.addEventListener('click', async () => {
+        try {
+          const file = new File([pkg.blob], pkg.filename, { type: 'image/png' });
+          await navigator.share({
+            files: [file],
+            title: pkg.filename,
+          });
+        } catch (err) {
+          if ((err as { name?: string })?.name !== 'AbortError') {
+            showToast('此瀏覽器不支援直接分享檔案，請改以長按圖片儲存', 'warn');
+          }
+        }
+      });
+      return;
+    }
+
     if (overlapModalConflicts && overlapModalConflicts.length > 0) {
-      const actionLabel = pendingOverlapAction === 'export-csv' ? '匯出 CSV' : '下載 PNG 名片';
+      const actionLabel = pendingOverlapAction === 'export-csv' ? '匯出 CSV' : '產生 PNG 名片';
       modalContainer.innerHTML = `
         <div class="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
           <div class="bg-white rounded-2xl shadow-2xl max-w-lg w-full p-5 space-y-4 border-2 border-amber-400">
@@ -1439,7 +1657,8 @@ export function mountAppController(root: HTMLElement): void {
         overlapModalConflicts = null;
         pendingOverlapAction = null;
         renderModals();
-        if (act === 'download-png') executeDownloadPng();
+        if (act === 'download-png') void executeDownloadPng(false);
+        else if (act === 'preview-png-modal') void executeDownloadPng(true);
         else if (act === 'export-csv') executeExportSingleCsv();
       });
       return;
@@ -1516,9 +1735,9 @@ export function mountAppController(root: HTMLElement): void {
                   <div class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
                     <div class="font-black text-slate-800">時段 ${i + 1}：${escapeHtml(formatSlotSchedule(s, true))}</div>
                     <div class="text-slate-700">
-                      前案結束：${escapeHtml(s.endTime || '未填')} ${escapeHtml(`${s.endDist}${s.endRoad}` || '未填地點')}
+                      ${s.noPrev ? '<strong>我前面沒有接案</strong>' : `前案結束：${escapeHtml(s.endTime || '未填')} ${escapeHtml(`${s.endDist}${s.endRoad}` || '未填地點')}`}
                       ➔
-                      ${s.noNext ? '<strong>無後續行程</strong>' : `${escapeHtml(s.nextTime || '未填')} ${escapeHtml(`${s.nextDist}${s.nextRoad}` || '未填地點')}`}
+                      ${s.noNext ? '<strong>我後面沒有接案</strong>' : `${escapeHtml(s.nextTime || '未填')} ${escapeHtml(`${s.nextDist}${s.nextRoad}` || '未填地點')}`}
                     </div>
                     <div class="text-amber-800">可接區域：${escapeHtml(s.areas.join('、') || '未填')}</div>
                   </div>

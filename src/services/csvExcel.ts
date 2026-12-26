@@ -21,7 +21,11 @@ export function buildCSVFromCards(cardsList: CardData[]): string {
   cardsList.forEach((d) => {
     const tagsStr = (d.tags || []).join('、');
     if (!d.slots || d.slots.length === 0) {
-      rows.push([d.name, d.org, d.phone, tagsStr, '', '', '', '', '', '', '', '', '', ''].map(csvEscape).join(','));
+      rows.push(
+        [d.name, d.org, d.phone, tagsStr, '', '', '', '', '', '', '', '', '', '', '']
+          .map(csvEscape)
+          .join(','),
+      );
     } else {
       d.slots.forEach((s) => {
         const isDates = s.scheduleType === 'dates';
@@ -33,9 +37,10 @@ export function buildCSVFromCards(cardsList: CardData[]): string {
             tagsStr,
             isDates ? '特定日期' : '固定星期',
             isDates ? sortDates(s.dates).join('、') : sortDays(s.days).join('、'),
-            s.endTime || '',
-            s.endDist || '',
-            s.endRoad || '',
+            s.noPrev ? '是' : '否',
+            s.noPrev ? '' : s.endTime || '',
+            s.noPrev ? '' : s.endDist || '',
+            s.noPrev ? '' : s.endRoad || '',
             s.noNext ? '是' : '否',
             s.noNext ? '' : s.nextTime || '',
             s.noNext ? '' : s.nextDist || '',
@@ -188,10 +193,11 @@ export function parseCardsFromCSVText(text: string): CardData[] {
   const idxTags = colIdx(['特質標籤', '特質']);
   const idxSchedType = colIdx(['排程類型']);
   const idxSched = colIdx(['星期或特定日期', '星期', '日期']);
+  const idxNoPrev = colIdx(['我前面沒有接案', '前面無接案', '無前案']);
   const idxEndTime = colIdx(['結束時間']);
   const idxEndDist = colIdx(['結束行政區']);
   const idxEndRoad = colIdx(['結束路段']);
-  const idxNoNext = colIdx(['無後續行程']);
+  const idxNoNext = colIdx(['我後面沒有接案', '無後續行程', '後面無接案']);
   const idxNextTime = colIdx(['後續開始時間']);
   const idxNextDist = colIdx(['後續行政區']);
   const idxNextRoad = colIdx(['後續路段']);
@@ -230,25 +236,34 @@ export function parseCardsFromCSVText(text: string): CardData[] {
     });
 
     const schedRaw = get(idxSched);
+    const noPrevRaw = get(idxNoPrev);
     const endTimeRaw = get(idxEndTime);
     const endDistRaw = get(idxEndDist);
     const areasRaw = get(idxAreas);
     const noNextRaw = get(idxNoNext);
 
-    if (schedRaw || endTimeRaw || endDistRaw || areasRaw || noNextRaw) {
+    if (schedRaw || noPrevRaw || endTimeRaw || endDistRaw || areasRaw || noNextRaw) {
       const schedParsed = parseScheduleFromCSVCell(get(idxSchedType), schedRaw);
+      const isNoPrev =
+        /^(是|true|1|y|yes|我前面沒有接案|前面無接案)$/i.test(noPrevRaw) ||
+        endTimeRaw.includes('前面沒有接案') ||
+        endTimeRaw.includes('前面無接案');
       const isNoNext =
-        /^(是|true|1|y|yes|無後續行程)$/i.test(noNextRaw) || get(idxNextTime).includes('無後續');
-      const endNorm = normalizeTimeString(endTimeRaw);
+        /^(是|true|1|y|yes|無後續行程|我後面沒有接案|後面無接案)$/i.test(noNextRaw) ||
+        get(idxNextTime).includes('無後續') ||
+        get(idxNextTime).includes('後面沒有接案') ||
+        get(idxNextTime).includes('後面無接案');
+      const endNorm = normalizeTimeString(isNoPrev ? '' : endTimeRaw);
       const nextNorm = normalizeTimeString(isNoNext ? '' : get(idxNextTime));
       person.slots.push(
         normalizeSlot({
           scheduleType: schedParsed.scheduleType,
           days: schedParsed.days,
           dates: schedParsed.dates,
+          noPrev: isNoPrev,
           endTime: endNorm.ok ? endNorm.value : '',
-          endDist: endDistRaw,
-          endRoad: get(idxEndRoad),
+          endDist: isNoPrev ? '' : endDistRaw,
+          endRoad: isNoPrev ? '' : get(idxEndRoad),
           noNext: isNoNext,
           nextTime: nextNorm.ok ? nextNorm.value : '',
           nextDist: isNoNext ? '' : get(idxNextDist),
@@ -290,9 +305,9 @@ export function exportRecordsToExcel(list: BatchRecord[], onlyFiltered: boolean)
         特質標籤: tagsStr,
         排程類型: '',
         '星期／特定日期': '',
-        結束時間: '',
+        '前案結束時間／前面沒有接案': '',
         結束地點: '',
-        '後續開始時間／無後續行程': '',
+        '後續開始時間／後面沒有接案': '',
         後續地點: '',
         可接案區域: '',
         單位名稱: d.org || '',
@@ -305,9 +320,9 @@ export function exportRecordsToExcel(list: BatchRecord[], onlyFiltered: boolean)
           特質標籤: tagsStr,
           排程類型: s.scheduleType === 'dates' ? '特定日期' : '固定星期',
           '星期／特定日期': formatSlotSchedule(s, true),
-          結束時間: s.endTime || '',
-          結束地點: `${s.endDist || ''}${s.endRoad || ''}`,
-          '後續開始時間／無後續行程': s.noNext ? '無後續行程' : s.nextTime || '',
+          '前案結束時間／前面沒有接案': s.noPrev ? '我前面沒有接案' : s.endTime || '',
+          結束地點: s.noPrev ? '' : `${s.endDist || ''}${s.endRoad || ''}`,
+          '後續開始時間／後面沒有接案': s.noNext ? '我後面沒有接案' : s.nextTime || '',
           後續地點: s.noNext ? '' : `${s.nextDist || ''}${s.nextRoad || ''}`,
           可接案區域: (s.areas || []).join('、'),
           單位名稱: d.org || '',
@@ -325,7 +340,7 @@ export function exportRecordsToExcel(list: BatchRecord[], onlyFiltered: boolean)
   const ws2 = XLSX.utils.json_to_sheet(sheet2Rows);
   ws2['!cols'] = [
     { wch: 14 }, { wch: 24 }, { wch: 11 }, { wch: 26 },
-    { wch: 12 }, { wch: 22 }, { wch: 24 }, { wch: 22 },
+    { wch: 24 }, { wch: 22 }, { wch: 24 }, { wch: 22 },
     { wch: 26 }, { wch: 20 }, { wch: 16 },
   ];
   XLSX.utils.book_append_sheet(wb, ws2, '空檔明細');

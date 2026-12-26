@@ -241,18 +241,25 @@ export function renderCaregiverCard(canvas: HTMLCanvasElement, data: CardData): 
       ctx.fillRect(cardX, curY, 12, cardH);
       ctx.restore();
 
-      const durText = slot.noNext
-        ? '後續無排案（可彈性銜接）'
-        : formatDuration(slot.endTime, slot.nextTime);
+      const isFlexible = slot.noPrev || slot.noNext;
+      const durText =
+        slot.noPrev && slot.noNext
+          ? '前後皆無接案（全天可彈性銜接）'
+          : slot.noPrev
+            ? '前面無接案（可彈性銜接）'
+            : slot.noNext
+              ? '後面無接案（可彈性銜接）'
+              : formatDuration(slot.endTime, slot.nextTime);
+
       let durPillW = 0;
       if (durText) {
         ctx.font = `700 21px ${FONT_FAMILY}`;
         durPillW = ctx.measureText(durText).width + 30;
         const pillX = cardX + cardW - 24 - durPillW;
         roundRectPath(ctx, pillX, curY + 21, durPillW, 36, 18);
-        ctx.fillStyle = slot.noNext ? '#DCFCE7' : '#FEF3C7';
+        ctx.fillStyle = isFlexible ? '#DCFCE7' : '#FEF3C7';
         ctx.fill();
-        ctx.fillStyle = slot.noNext ? '#166534' : '#92400E';
+        ctx.fillStyle = isFlexible ? '#166534' : '#92400E';
         ctx.fillText(durText, pillX + 15, curY + 40);
       }
 
@@ -277,24 +284,36 @@ export function renderCaregiverCard(canvas: HTMLCanvasElement, data: CardData): 
       const leftX = cardX + 28;
       const rightX = leftX + halfW + 56;
 
+      // Left box: 前案結束 / 我前面沒有接案
       roundRectPath(ctx, leftX, boxY, halfW, boxH, 14);
-      ctx.fillStyle = '#F8FAFC';
+      ctx.fillStyle = slot.noPrev ? '#F0FDF4' : '#F8FAFC';
       ctx.fill();
-      ctx.strokeStyle = '#E2E8F0';
+      ctx.strokeStyle = slot.noPrev ? '#BBF7D0' : '#E2E8F0';
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      ctx.fillStyle = '#64748B';
-      ctx.font = `700 19px ${FONT_FAMILY}`;
-      ctx.fillText('前案結束', leftX + 18, boxY + 32);
-      ctx.fillStyle = '#0F172A';
-      ctx.font = `900 34px ${FONT_FAMILY}`;
-      ctx.fillText(slot.endTime || '未填時間', leftX + 114, boxY + 32);
+      if (slot.noPrev) {
+        ctx.fillStyle = '#15803D';
+        ctx.font = `900 28px ${FONT_FAMILY}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('我前面沒有接案', leftX + halfW / 2, boxY + 40);
+        ctx.fillStyle = '#166534';
+        ctx.font = `500 20px ${FONT_FAMILY}`;
+        ctx.fillText('當天前面尚無排案', leftX + halfW / 2, boxY + 78);
+        ctx.textAlign = 'left';
+      } else {
+        ctx.fillStyle = '#64748B';
+        ctx.font = `700 19px ${FONT_FAMILY}`;
+        ctx.fillText('前案結束', leftX + 18, boxY + 32);
+        ctx.fillStyle = '#0F172A';
+        ctx.font = `900 34px ${FONT_FAMILY}`;
+        ctx.fillText(slot.endTime || '未填時間', leftX + 114, boxY + 32);
 
-      const endLoc = `${slot.endDist || ''}${slot.endRoad || ''}` || '未填寫地點';
-      ctx.fillStyle = slot.endDist || slot.endRoad ? '#334155' : '#94A3B8';
-      ctx.font = `700 24px ${FONT_FAMILY}`;
-      ctx.fillText(truncateText(ctx, `📍 ${endLoc}`, halfW - 32), leftX + 18, boxY + 80);
+        const endLoc = `${slot.endDist || ''}${slot.endRoad || ''}` || '未填寫地點';
+        ctx.fillStyle = slot.endDist || slot.endRoad ? '#334155' : '#94A3B8';
+        ctx.font = `700 24px ${FONT_FAMILY}`;
+        ctx.fillText(truncateText(ctx, `📍 ${endLoc}`, halfW - 32), leftX + 18, boxY + 80);
+      }
 
       ctx.fillStyle = isDates ? '#4338CA' : '#0D9488';
       ctx.font = `900 36px ${FONT_FAMILY}`;
@@ -302,6 +321,7 @@ export function renderCaregiverCard(canvas: HTMLCanvasElement, data: CardData): 
       ctx.fillText('➔', leftX + halfW + 28, boxY + 55);
       ctx.textAlign = 'left';
 
+      // Right box: 後案開始 / 我後面沒有接案
       roundRectPath(ctx, rightX, boxY, halfW, boxH, 14);
       ctx.fillStyle = slot.noNext ? '#F0FDF4' : '#F8FAFC';
       ctx.fill();
@@ -311,12 +331,12 @@ export function renderCaregiverCard(canvas: HTMLCanvasElement, data: CardData): 
 
       if (slot.noNext) {
         ctx.fillStyle = '#15803D';
-        ctx.font = `900 30px ${FONT_FAMILY}`;
+        ctx.font = `900 28px ${FONT_FAMILY}`;
         ctx.textAlign = 'center';
-        ctx.fillText('無後續行程', rightX + halfW / 2, boxY + 40);
+        ctx.fillText('我後面沒有接案', rightX + halfW / 2, boxY + 40);
         ctx.fillStyle = '#166534';
         ctx.font = `500 20px ${FONT_FAMILY}`;
-        ctx.fillText('當天後續尚無接案', rightX + halfW / 2, boxY + 78);
+        ctx.fillText('當天後面尚無排案', rightX + halfW / 2, boxY + 78);
         ctx.textAlign = 'left';
       } else {
         ctx.fillStyle = '#64748B';
@@ -369,7 +389,7 @@ export function renderCaregiverCard(canvas: HTMLCanvasElement, data: CardData): 
     });
   }
 
-  // Minimal Footer (timestamp only; QR code and dual-track block removed)
+  // Minimal Footer
   const footerY = totalH - OUTER_PAD - footerH;
   ctx.fillStyle = '#F8FAFC';
   ctx.fillRect(OUTER_PAD, footerY, INNER_W, footerH);

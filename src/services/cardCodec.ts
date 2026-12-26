@@ -123,18 +123,21 @@ export function getSlotErrors(slot: TimeSlot): string[] {
     errs.push('請至少勾選一個星期');
   }
 
-  const endNorm = normalizeTimeString(slot.endTime);
-  if (!endNorm.ok) errs.push(`結束時間格式錯誤（${slot.endTime}），請輸入 00:00～23:59`);
+  const endNorm = slot.noPrev ? { ok: true, value: '' } : normalizeTimeString(slot.endTime);
+  if (!slot.noPrev && !endNorm.ok) {
+    errs.push(`結束時間格式錯誤（${slot.endTime}），請輸入 00:00～23:59`);
+  }
 
-  if (!slot.noNext) {
-    const nextNorm = normalizeTimeString(slot.nextTime);
-    if (!nextNorm.ok) errs.push(`後續開始時間格式錯誤（${slot.nextTime}），請輸入 00:00～23:59`);
-    if (endNorm.ok && nextNorm.ok && endNorm.value && nextNorm.value) {
-      const a = timeToMinutes(endNorm.value);
-      const b = timeToMinutes(nextNorm.value);
-      if (a !== null && b !== null && a >= b) {
-        errs.push(`前案結束時間（${endNorm.value}）不可晚於或等於後續開始時間（${nextNorm.value}）`);
-      }
+  const nextNorm = slot.noNext ? { ok: true, value: '' } : normalizeTimeString(slot.nextTime);
+  if (!slot.noNext && !nextNorm.ok) {
+    errs.push(`後續開始時間格式錯誤（${slot.nextTime}），請輸入 00:00～23:59`);
+  }
+
+  if (!slot.noPrev && !slot.noNext && endNorm.ok && nextNorm.ok && endNorm.value && nextNorm.value) {
+    const a = timeToMinutes(endNorm.value);
+    const b = timeToMinutes(nextNorm.value);
+    if (a !== null && b !== null && a >= b) {
+      errs.push(`前案結束時間（${endNorm.value}）不可晚於或等於後續開始時間（${nextNorm.value}）`);
     }
   }
   return errs;
@@ -160,18 +163,18 @@ function getSharedScheduleLabels(a: TimeSlot, b: TimeSlot): string[] {
 }
 
 function describeSlotWindow(slot: TimeSlot): string {
+  if (slot.noPrev && slot.noNext) return '全天皆無接案';
   const start = normalizeTimeString(slot.endTime);
-  const startText = start.ok && start.value ? start.value : '未填';
-  if (slot.noNext) return `${startText}～無後續行程`;
+  const startText = slot.noPrev ? '前面無接案' : start.ok && start.value ? start.value : '未填';
   const end = normalizeTimeString(slot.nextTime);
-  const endText = end.ok && end.value ? end.value : '未填';
+  const endText = slot.noNext ? '後面無接案' : end.ok && end.value ? end.value : '未填';
   return `${startText}～${endText}`;
 }
 
 function slotsTimeOverlap(a: TimeSlot, b: TimeSlot): boolean {
-  const startA = timeToMinutes(a.endTime);
+  const startA = a.noPrev ? 0 : timeToMinutes(a.endTime);
   const endA = a.noNext ? 24 * 60 : timeToMinutes(a.nextTime);
-  const startB = timeToMinutes(b.endTime);
+  const startB = b.noPrev ? 0 : timeToMinutes(b.endTime);
   const endB = b.noNext ? 24 * 60 : timeToMinutes(b.nextTime);
 
   const validRangeA = startA !== null && endA !== null && startA < endA;
@@ -247,19 +250,22 @@ export function normalizeSlot(s: Partial<TimeSlot> & { day?: string }): TimeSlot
       days = DAYS_LIST.includes(normalized) ? [normalized] : ['星期一'];
     } else days = ['星期一'];
   }
+  const noPrev = Boolean(s.noPrev);
+  const noNext = Boolean(s.noNext);
   const endNorm = normalizeTimeString(s.endTime || '');
   const nextNorm = normalizeTimeString(s.nextTime || '');
   return {
     scheduleType,
     days,
     dates,
-    endTime: endNorm.ok ? endNorm.value : '',
-    endDist: s.endDist || '',
-    endRoad: s.endRoad || '',
-    noNext: Boolean(s.noNext),
-    nextTime: s.noNext ? '' : nextNorm.ok ? nextNorm.value : '',
-    nextDist: s.noNext ? '' : s.nextDist || '',
-    nextRoad: s.noNext ? '' : s.nextRoad || '',
+    noPrev,
+    endTime: noPrev ? '' : endNorm.ok ? endNorm.value : '',
+    endDist: noPrev ? '' : s.endDist || '',
+    endRoad: noPrev ? '' : s.endRoad || '',
+    noNext,
+    nextTime: noNext ? '' : nextNorm.ok ? nextNorm.value : '',
+    nextDist: noNext ? '' : s.nextDist || '',
+    nextRoad: noNext ? '' : s.nextRoad || '',
     areas: Array.isArray(s.areas) ? Array.from(new Set(s.areas.filter(Boolean))) : [],
   };
 }
